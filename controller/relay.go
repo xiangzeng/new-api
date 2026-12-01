@@ -92,6 +92,8 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
 
 	defer func() {
 		if newAPIError != nil {
+			// 上游余额 / 额度 / 号池用尽类错误改写成中性提示，不把上游欠费信息露给用户
+			newAPIError = service.RewriteUpstreamAccountInsufficientError(newAPIError)
 			// 已向客户端吐过内容时无法透明切换，但故障线路已被级联隔离，
 			// 补一句提示说明重试即可换线路（流已写出时只随错误日志留痕）
 			if relayInfo != nil && relayInfo.HasSendResponse() &&
@@ -525,13 +527,21 @@ func processChannelError(c *gin.Context, channelError types.ChannelError, err *t
 			adminInfo["multi_key_index"] = common.GetContextKeyInt(c, constant.ContextKeyChannelMultiKeyIndex)
 		}
 		service.AppendChannelAffinityAdminInfo(c, adminInfo)
+		logContent := err.MaskSensitiveErrorWithStatusCode()
+		if rewritten := service.RewriteUpstreamAccountInsufficientError(err); rewritten != err {
+			// 用户日志页只显示改写后的提示，上游原文仅管理员可见
+			adminInfo["upstream_error"] = logContent
+			logContent = rewritten.MaskSensitiveErrorWithStatusCode()
+			other["error_code"] = rewritten.GetErrorCode()
+			other["status_code"] = rewritten.StatusCode
+		}
 		other["admin_info"] = adminInfo
 		startTime := common.GetContextKeyTime(c, constant.ContextKeyRequestStartTime)
 		if startTime.IsZero() {
 			startTime = time.Now()
 		}
 		useTimeSeconds := int(time.Since(startTime).Seconds())
-		dbErr := model.RecordErrorLog(c, userId, channelId, modelName, tokenName, err.MaskSensitiveErrorWithStatusCode(), tokenId, useTimeSeconds, common.GetContextKeyBool(c, constant.ContextKeyIsStream), userGroup, other)
+		dbErr := model.RecordErrorLog(c, userId, channelId, modelName, tokenName, logContent, tokenId, useTimeSeconds, common.GetContextKeyBool(c, constant.ContextKeyIsStream), userGroup, other)
 		if dbErr != nil {
 			auditEntry.SkipReason = "db_write_failed"
 		} else {
@@ -778,7 +788,11 @@ func RelayTask(c *gin.Context) {
 
 // respondTaskError 统一输出 Task 错误响应（含 429 限流提示改写）
 func respondTaskError(c *gin.Context, taskErr *taskdto.TaskError) {
-	if taskErr.StatusCode == http.StatusTooManyRequests {
+	if service.IsUpstreamAccountInsufficientTaskMessage(taskErr.LocalError, taskErr.Message) {
+		taskErr.StatusCode = service.UpstreamAccountInsufficientStatus
+		taskErr.Code = service.UpstreamAccountInsufficientCode
+		taskErr.Message = service.UpstreamAccountInsufficientMessage
+	} else if taskErr.StatusCode == http.StatusTooManyRequests {
 		taskErr.Message = "当前分组上游负载已饱和，请稍后再试"
 	}
 	c.JSON(taskErr.StatusCode, taskErr)
