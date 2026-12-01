@@ -43,6 +43,7 @@ import {
   ApiKeyCell,
   DailyQuotaUsage,
   IpRestrictionsCell,
+  KeyUsageSummary,
   ModelLimitsCell,
   UnlimitedQuotaBadge,
 } from './api-keys-cells'
@@ -152,6 +153,7 @@ export function useApiKeysColumns(now: number): ColumnDef<ApiKey>[] {
             <div className='space-y-1'>
               <UnlimitedQuotaBadge used={apiKey.used_quota} />
               <DailyQuotaUsage apiKey={apiKey} />
+              <KeyUsageSummary apiKey={apiKey} />
             </div>
           )
         }
@@ -177,6 +179,7 @@ export function useApiKeysColumns(now: number): ColumnDef<ApiKey>[] {
                 className={cn('h-1.5', getQuotaProgressColor(percentage))}
               />
               <DailyQuotaUsage apiKey={apiKey} />
+              <KeyUsageSummary apiKey={apiKey} />
             </TooltipTrigger>
             <TooltipContent>
               <div className='space-y-1 text-xs'>
@@ -195,7 +198,7 @@ export function useApiKeysColumns(now: number): ColumnDef<ApiKey>[] {
           </Tooltip>
         )
       },
-      size: 170,
+      size: 190,
     },
     {
       accessorKey: 'group',

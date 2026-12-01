@@ -200,6 +200,29 @@ export function DailyQuotaUsage(props: DailyQuotaUsageProps) {
   )
 }
 
+type KeyUsageSummaryProps = {
+  apiKey: ApiKey
+}
+
+/**
+ * Last-24h and lifetime usage, shown for every key (unlimited ones included)
+ * so a long-idle key that suddenly starts spending stands out at a glance.
+ */
+export function KeyUsageSummary(props: KeyUsageSummaryProps) {
+  const { t } = useTranslation()
+  const recent = props.apiKey.recent_used_quota ?? 0
+  return (
+    <div className='text-muted-foreground space-y-0.5 text-xs tabular-nums'>
+      <div className={cn(recent > 0 && 'text-foreground font-medium')}>
+        {t('Last 24h:')} {formatQuota(recent)}
+      </div>
+      <div>
+        {t('Total used:')} {formatQuota(props.apiKey.used_quota)}
+      </div>
+    </div>
+  )
+}
+
 export function ModelLimitsCell({ apiKey }: { apiKey: ApiKey }) {
   const { t } = useTranslation()
 

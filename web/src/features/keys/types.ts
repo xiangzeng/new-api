@@ -32,6 +32,7 @@ export const apiKeySchema = z.object({
   unlimited_quota: z.boolean(),
   daily_quota_limit: z.number().nullish().default(0), // 0 for no daily limit
   daily_used_quota: z.number().nullish().default(0), // usage of the current server day
+  recent_used_quota: z.number().nullish().default(0), // usage in the last 24 hours (hourly buckets)
   expired_time: z.number(), // -1 for never expires
   created_time: z.number(),
   accessed_time: z.number(),

@@ -46,6 +46,7 @@ const baseApiKey: ApiKey = {
   unlimited_quota: true,
   daily_quota_limit: 0,
   daily_used_quota: 0,
+  recent_used_quota: 0,
   expired_time: -1,
   created_time: 1,
   accessed_time: 0,

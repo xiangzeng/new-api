@@ -11,6 +11,7 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/model"
@@ -32,10 +33,11 @@ type tokenPageResponse struct {
 }
 
 type tokenResponseItem struct {
-	ID     int    `json:"id"`
-	Name   string `json:"name"`
-	Key    string `json:"key"`
-	Status int    `json:"status"`
+	ID              int    `json:"id"`
+	Name            string `json:"name"`
+	Key             string `json:"key"`
+	Status          int    `json:"status"`
+	RecentUsedQuota int64  `json:"recent_used_quota"`
 }
 
 type tokenKeyResponse struct {
@@ -99,7 +101,7 @@ func openTokenControllerTestDB(t *testing.T) *gorm.DB {
 func migrateTokenControllerTestDB(t *testing.T, db *gorm.DB) {
 	t.Helper()
 
-	if err := db.AutoMigrate(&model.Token{}); err != nil {
+	if err := db.AutoMigrate(&model.Token{}, &model.TokenUsageHourly{}); err != nil {
 		t.Fatalf("failed to migrate token table: %v", err)
 	}
 }
@@ -576,5 +578,44 @@ func TestGetTokenKeyRequiresOwnershipAndReturnsFullKey(t *testing.T) {
 	}
 	if strings.Contains(unauthorizedRecorder.Body.String(), token.Key) {
 		t.Fatalf("unauthorized key response leaked raw token key: %s", unauthorizedRecorder.Body.String())
+	}
+}
+
+func TestGetAllTokensReturnsRecentUsedQuota(t *testing.T) {
+	db := setupTokenControllerTestDB(t)
+	active := seedToken(t, db, 1, "active-token", "recent1234usage5678")
+	idle := seedToken(t, db, 1, "idle-token", "idle1234usage5678")
+
+	hour := time.Now().Unix() - time.Now().Unix()%3600
+	rows := []model.TokenUsageHourly{
+		{TokenId: active.Id, Hour: hour, Quota: 300},
+		{TokenId: active.Id, Hour: hour - 3*3600, Quota: 200},
+		// 超出 24 小时窗口，不计入
+		{TokenId: active.Id, Hour: hour - 30*3600, Quota: 9999},
+	}
+	if err := db.Create(&rows).Error; err != nil {
+		t.Fatalf("failed to seed token usage: %v", err)
+	}
+
+	ctx, recorder := newAuthenticatedContext(t, http.MethodGet, "/api/token/?p=1&size=10", nil, 1)
+	GetAllTokens(ctx)
+
+	response := decodeAPIResponse(t, recorder)
+	if !response.Success {
+		t.Fatalf("expected success response, got message: %s", response.Message)
+	}
+	var page tokenPageResponse
+	if err := common.Unmarshal(response.Data, &page); err != nil {
+		t.Fatalf("failed to decode token page response: %v", err)
+	}
+	got := map[int]int64{}
+	for _, item := range page.Items {
+		got[item.ID] = item.RecentUsedQuota
+	}
+	if got[active.Id] != 500 {
+		t.Fatalf("expected active token recent usage 500, got %d", got[active.Id])
+	}
+	if v, ok := got[idle.Id]; !ok || v != 0 {
+		t.Fatalf("expected idle token recent usage 0 in response, got %d (present=%v)", v, ok)
 	}
 }

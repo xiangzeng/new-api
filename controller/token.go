@@ -39,12 +39,19 @@ type tokenRequest struct {
 type tokenResponse struct {
 	*model.Token
 	AutoGroups []string `json:"auto_groups"`
+	// RecentUsedQuota 近 24 小时用量，列表直接显示，便于发现久未使用的 Key 突然被调用
+	RecentUsedQuota int64 `json:"recent_used_quota"`
 }
 
 func buildMaskedTokenResponse(token *model.Token) *tokenResponse {
 	if token == nil {
 		return nil
 	}
+	recent := model.GetTokensRecentUsedQuota([]int{token.Id})
+	return buildMaskedTokenResponseWithUsage(token, recent[token.Id])
+}
+
+func buildMaskedTokenResponseWithUsage(token *model.Token, recentUsedQuota int64) *tokenResponse {
 	maskedToken := *token
 	maskedToken.Key = token.GetMaskedKey()
 	// 数据库里的 daily_used_quota 可能还停在前一天，对外统一返回当天实际用量
@@ -57,13 +64,24 @@ func buildMaskedTokenResponse(token *model.Token) *tokenResponse {
 	if len(autoGroups) == 0 {
 		autoGroups = nil
 	}
-	return &tokenResponse{Token: &maskedToken, AutoGroups: autoGroups}
+	return &tokenResponse{Token: &maskedToken, AutoGroups: autoGroups, RecentUsedQuota: recentUsedQuota}
 }
 
 func buildMaskedTokenResponses(tokens []*model.Token) []*tokenResponse {
 	maskedTokens := make([]*tokenResponse, 0, len(tokens))
+	tokenIds := make([]int, 0, len(tokens))
 	for _, token := range tokens {
-		maskedTokens = append(maskedTokens, buildMaskedTokenResponse(token))
+		if token != nil {
+			tokenIds = append(tokenIds, token.Id)
+		}
+	}
+	// 整页一次查询，避免逐个令牌查库
+	recent := model.GetTokensRecentUsedQuota(tokenIds)
+	for _, token := range tokens {
+		if token == nil {
+			continue
+		}
+		maskedTokens = append(maskedTokens, buildMaskedTokenResponseWithUsage(token, recent[token.Id]))
 	}
 	return maskedTokens
 }

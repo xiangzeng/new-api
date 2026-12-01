@@ -117,6 +117,12 @@ func main() {
 	// 渠道日用量统计（内存累计 → 周期落库，供渠道「最近 N 天消耗」读取）
 	go model.UpdateChannelDailyUsage()
 
+	// 令牌小时用量（API Key 列表「近 24 小时用量」）：首次上线先从日志回填，再每分钟落库
+	go func() {
+		model.BackfillTokenUsageHourlyIfEmpty()
+		model.UpdateTokenUsageHourly()
+	}()
+
 	// 渠道今日累计消耗：先同步做种（级联每日额度上限判定用），再周期性与库对账
 	model.SyncChannelTodayQuota()
 	go model.StartChannelTodayQuotaSyncLoop()
@@ -261,6 +267,8 @@ func main() {
 	}
 	// 渠道日用量内存增量落库，同样避免重启丢数
 	model.SaveChannelDailyUsageCache()
+	// 令牌小时用量内存增量落库
+	model.SaveTokenUsageHourlyCache()
 	// 渠道指标尚未上报的分钟桶增量落库，蓝绿切换不丢最后一段数据
 	model.FlushChannelMetricsShared()
 	common.SysLog("server exited")
