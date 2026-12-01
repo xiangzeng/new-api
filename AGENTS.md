@@ -27,7 +27,8 @@ DO NOT send optional commentary
 - **删除只用 `trash`**：禁止 `rm` / `rm -rf` / `git clean -f`。
 - **危险 git 前先备份**：`git reset --hard` / `git checkout -- .` / `git restore` / `git filter-branch` 等可能丢文件的命令，先备份受影响文件。
 - **git commit 流程**：先输出 commit 信息供用户审核（规范见 `.claude/skills/protocol-dev/references/commit-guide.md`，不读不得生成），确认后再提交，内容与展示完全一致，禁止附加任何辅助编程标识（如 Co-Authored-By）
-- **worktree**：必须放项目同级目录 `../new-api--{分支名}/`（分支名 `/` 换 `-`），禁止 `.git/worktrees` 或项目内路径
+- **分支**：默认直接在 `main` 上开发，不为单个任务新建功能分支或 worktree（同一时间基本只有一个任务）。注意推送 `main` 会触发自动构建与部署，未验证的改动不要推。只有用户明确要求隔离开发时才建分支。
+- **worktree**：确需建时必须放项目同级目录 `../new-api--{分支名}/`（分支名 `/` 换 `-`），禁止 `.git/worktrees` 或项目内路径
 - **生产纪律**：报错排查先 SSH 看真实日志（排障资料在上层 `RsTroubleDebug/`），禁止凭代码推测直接改；本地验证涉及数据库用 Docker 临时库，禁止直连生产库；部署前确认 GitHub Actions 构建绿；严禁触发原作者命名空间的 CI/部署 workflow
 - **数据库三库兼容**为最硬底线（细则见下方 Backend Rules 与 `protocol-dev/references/project-guide.md`）
 
