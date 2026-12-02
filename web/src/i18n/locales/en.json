@@ -5161,6 +5161,8 @@
     "View the generated image": "View the generated image",
     "View your topup transaction records and payment history": "View your topup transaction records and payment history",
     "Viewed channel key {{name}} (ID: {{id}})": "Viewed channel key {{name}} (ID: {{id}})",
+    "Viewed the full key of token {{name}} (ID: {{id}})": "Viewed the full key of token {{name}} (ID: {{id}})",
+    "Viewed the full keys of {{count}} tokens": "Viewed the full keys of {{count}} tokens",
     "Violation Code": "Violation Code",
     "Violation deduction amount": "Violation deduction amount",
     "Violation Fee": "Violation Fee",

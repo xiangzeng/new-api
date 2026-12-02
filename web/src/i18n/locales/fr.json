@@ -5161,6 +5161,8 @@
     "View the generated image": "Voir l'image générée",
     "View your topup transaction records and payment history": "Afficher vos enregistrements de transactions de recharge et votre historique de paiement",
     "Viewed channel key {{name}} (ID: {{id}})": "Clé du canal {{name}} consultée (ID : {{id}})",
+    "Viewed the full key of token {{name}} (ID: {{id}})": "Viewed the full key of token {{name}} (ID: {{id}})",
+    "Viewed the full keys of {{count}} tokens": "Viewed the full keys of {{count}} tokens",
     "Violation Code": "Code de violation",
     "Violation deduction amount": "Montant de la déduction pour violation",
     "Violation Fee": "Frais de violation",

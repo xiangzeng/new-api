@@ -1,0 +1,398 @@
+package service
+
+import (
+	"fmt"
+	"io"
+	"net/http"
+	"net/url"
+	"os"
+	"strings"
+	"time"
+
+	"github.com/QuantumNous/new-api/common"
+	"github.com/QuantumNous/new-api/model"
+	"github.com/QuantumNous/new-api/pkg/usageanomaly"
+	"github.com/QuantumNous/new-api/setting/system_setting"
+)
+
+// 用量异常监测（防盗刷）。只在主节点运行，周期性读 quota_data 与审计日志，
+// 用 pkg/usageanomaly 检测，结果按去重键写入 usage_anomaly_events，再按级别推送 Telegram。
+//
+// 开关、推送配置只读环境变量，不进后台系统设置：管理员账号被盗时，攻击者不能在后台把监测关掉。
+//
+//	USAGE_ANOMALY_ENABLED                 默认 true
+//	USAGE_ANOMALY_INTERVAL_MINUTES        默认 10
+//	USAGE_ANOMALY_TG_BOT_TOKEN / USAGE_ANOMALY_TG_CHAT_ID   不配则只落库不推送
+//	USAGE_ANOMALY_TG_MENTION              critical 消息末尾 @ 谁，逗号分隔
+//	USAGE_ANOMALY_NOTIFY_MIN_SEVERITY     info / warn / critical，默认 warn
+//	USAGE_ANOMALY_COOLDOWN_HOURS          同一用户用量类 warn 的推送冷却，默认 6
+
+// usageAnomalyTelegramAPI Telegram Bot API 地址，测试里换成本地假服务。
+var usageAnomalyTelegramAPI = "https://api.telegram.org"
+
+var usageAnomalyUsageRules = []string{
+	string(usageanomaly.RuleDailySpike),
+	string(usageanomaly.RuleWindowSpike),
+	string(usageanomaly.RuleModelShift),
+	string(usageanomaly.RuleTokenShift),
+	string(usageanomaly.RuleColdStart),
+}
+
+var usageAnomalyRuleLabels = map[usageanomaly.Rule]string{
+	usageanomaly.RuleDailySpike:  "当日用量突增",
+	usageanomaly.RuleWindowSpike: "短时用量突增",
+	usageanomaly.RuleModelShift:  "模型结构突变",
+	usageanomaly.RuleTokenShift:  "新 Key 成为主力",
+	usageanomaly.RuleColdStart:   "新号 / 沉睡号大额消耗",
+	usageanomaly.RuleAdminOp:     "管理端高危操作",
+	usageanomaly.RuleNewIPLogin:  "新 IP 登录",
+	usageanomaly.RuleKeyView:     "新 IP 登录后查看 Key",
+}
+
+// UsageAnomalyRuleLabel 规则的中文名，看板也用。
+func UsageAnomalyRuleLabel(rule string) string {
+	if label, ok := usageAnomalyRuleLabels[usageanomaly.Rule(rule)]; ok {
+		return label
+	}
+	return rule
+}
+
+type usageAnomalyMonitor struct {
+	cfg          usageanomaly.Config
+	baselineDate string
+	baselineRows []usageanomaly.Usage
+	knownIPs     map[int]map[string]bool
+	knownIPsEnd  int64
+	knownIPsAt   int64
+}
+
+// StartUsageAnomalyMonitor 启动用量异常监测循环（仅主节点）。
+func StartUsageAnomalyMonitor() {
+	if !common.IsMasterNode {
+		return
+	}
+	if !common.GetEnvOrDefaultBool("USAGE_ANOMALY_ENABLED", true) {
+		common.SysLog("usage anomaly monitor disabled by USAGE_ANOMALY_ENABLED")
+		return
+	}
+	interval := time.Duration(max(common.GetEnvOrDefault("USAGE_ANOMALY_INTERVAL_MINUTES", 10), 1)) * time.Minute
+	m := &usageAnomalyMonitor{cfg: usageanomaly.DefaultConfig()}
+	go func() {
+		// 等各节点把启动前的用量缓存落库后再跑第一轮
+		time.Sleep(3 * time.Minute)
+		for {
+			m.runSafely(time.Now())
+			time.Sleep(interval)
+		}
+	}()
+}
+
+func (m *usageAnomalyMonitor) runSafely(now time.Time) {
+	defer func() {
+		if r := recover(); r != nil {
+			common.SysError(fmt.Sprintf("usage anomaly monitor panic: %v", r))
+		}
+	}()
+	if err := m.run(now); err != nil {
+		common.SysError("usage anomaly monitor: " + err.Error())
+	}
+}
+
+func (m *usageAnomalyMonitor) run(now time.Time) error {
+	cfg := m.cfg
+	local := now.In(cfg.Location)
+	todayStart := time.Date(local.Year(), local.Month(), local.Day(), 0, 0, 0, 0, cfg.Location).Unix()
+	dateKey := local.Format("20060102")
+
+	// 基线（今天以前）每天只读一次，今天的数据每轮重读
+	if m.baselineDate != dateKey {
+		rows, err := model.LoadUsageForAnomaly(todayStart-int64(cfg.BaselineDays)*86400, todayStart)
+		if err != nil {
+			return fmt.Errorf("load baseline usage: %w", err)
+		}
+		m.baselineRows, m.baselineDate = rows, dateKey
+	}
+	todayRows, err := model.LoadUsageForAnomaly(todayStart, now.Unix()+3600)
+	if err != nil {
+		return fmt.Errorf("load today usage: %w", err)
+	}
+	rows := make([]usageanomaly.Usage, 0, len(m.baselineRows)+len(todayRows))
+	rows = append(append(rows, m.baselineRows...), todayRows...)
+
+	userIDs := map[int]bool{}
+	tokenIDs := map[int]bool{}
+	for _, r := range todayRows {
+		userIDs[r.UserID] = true
+		tokenIDs[r.TokenID] = true
+	}
+
+	// 已知登录 IP 每小时刷新一次；审计事件从已知 IP 的截止点读起，两段首尾相接，不漏不重
+	lookback := now.Unix() - cfg.TargetUpdateWindowS - 3600
+	if m.knownIPs == nil || now.Unix()-m.knownIPsAt >= 3600 {
+		known, err := model.LoadKnownLoginIPs(lookback-90*86400, lookback)
+		if err != nil {
+			return fmt.Errorf("load known login ips: %w", err)
+		}
+		m.knownIPs, m.knownIPsEnd, m.knownIPsAt = known, lookback, now.Unix()
+	}
+	events, err := model.LoadAuditEventsForAnomaly(m.knownIPsEnd)
+	if err != nil {
+		return fmt.Errorf("load audit events: %w", err)
+	}
+	for _, e := range events {
+		userIDs[e.UserID] = true
+		if e.TargetUserID > 0 {
+			userIDs[e.TargetUserID] = true
+		}
+	}
+
+	users, err := model.LoadUsersForAnomaly(mapKeys(userIDs))
+	if err != nil {
+		return fmt.Errorf("load users: %w", err)
+	}
+	tokenCreated, err := model.LoadTokenCreatedForAnomaly(mapKeys(tokenIDs))
+	if err != nil {
+		return fmt.Errorf("load tokens: %w", err)
+	}
+
+	findings := usageanomaly.Detect(now, cfg, users, tokenCreated, rows)
+	findings = append(findings, usageanomaly.DetectAudit(cfg, events, m.knownIPs, users)...)
+	if len(findings) == 0 {
+		return nil
+	}
+	return m.persistAndNotify(now, findings)
+}
+
+func (m *usageAnomalyMonitor) persistAndNotify(now time.Time, findings []usageanomaly.Finding) error {
+	existing, err := model.CountUsageAnomalyEvents()
+	if err != nil {
+		return fmt.Errorf("count events: %w", err)
+	}
+	// 首次上线时表是空的，这一轮的发现只落库不推送，避免把当天已发生的事一股脑推出去
+	bootstrap := existing == 0
+
+	notifier := newUsageAnomalyNotifier()
+	cooldown := int64(max(common.GetEnvOrDefault("USAGE_ANOMALY_COOLDOWN_HOURS", 6), 0)) * 3600
+	var outgoing []*model.UsageAnomalyEvent
+	var outgoingFindings []usageanomaly.Finding
+	sentThisRun := map[int]bool{}
+	for _, f := range findings {
+		evidence, err := common.Marshal(f.Evidence)
+		if err != nil {
+			evidence = []byte("{}")
+		}
+		ev := &model.UsageAnomalyEvent{
+			DedupeKey:     f.DedupeKey,
+			UserId:        f.UserID,
+			Username:      truncateRunes(f.Username, 64),
+			Rule:          string(f.Rule),
+			Severity:      string(f.Severity),
+			Summary:       f.Summary,
+			Evidence:      string(evidence),
+			ObservedQuota: f.ObservedQuota,
+			BaselineQuota: f.BaselineQuota,
+			WindowStart:   f.WindowStart,
+			WindowEnd:     f.WindowEnd,
+		}
+		inserted, err := model.InsertUsageAnomalyEventIfAbsent(ev)
+		if err != nil {
+			common.SysError("usage anomaly: insert event: " + err.Error())
+			continue
+		}
+		if !inserted {
+			continue
+		}
+		common.SysLog(fmt.Sprintf("usage anomaly [%s] %s %s: %s", f.Severity, f.Rule, f.Username, f.Summary))
+
+		status := model.UsageAnomalyNotifyPending
+		switch {
+		case bootstrap:
+			status = model.UsageAnomalyNotifySuppressed
+		case !notifier.enabled() || usageanomaly.SeverityRank(f.Severity) < usageanomaly.SeverityRank(notifier.minSeverity):
+			status = model.UsageAnomalyNotifySkipped
+		case f.Severity == usageanomaly.SeverityWarn && isUsageRule(f.Rule) && cooldown > 0 && !sentThisRun[f.UserID]:
+			last, err := model.LastUsageAnomalyNotifiedAt(f.UserID, usageAnomalyUsageRules)
+			if err == nil && last > 0 && now.Unix()-last < cooldown {
+				status = model.UsageAnomalyNotifySuppressed
+			}
+		}
+		if status != model.UsageAnomalyNotifyPending {
+			_ = model.UpdateUsageAnomalyNotify(ev.Id, status, 0)
+			continue
+		}
+		outgoing = append(outgoing, ev)
+		outgoingFindings = append(outgoingFindings, f)
+		sentThisRun[f.UserID] = true
+		// 先记为已推送：冷却期从这一刻算起；同一轮里同一用户的其余发现合进同一条消息
+		_ = model.UpdateUsageAnomalyNotify(ev.Id, model.UsageAnomalyNotifySent, now.Unix())
+	}
+	if len(outgoing) == 0 {
+		return nil
+	}
+
+	status := model.UsageAnomalyNotifySent
+	if err := notifier.send(formatUsageAnomalyMessages(m.cfg, outgoingFindings, notifier.mention)); err != nil {
+		common.SysError("usage anomaly: telegram: " + err.Error())
+		status = model.UsageAnomalyNotifyFailed
+	}
+	if status != model.UsageAnomalyNotifySent {
+		for _, ev := range outgoing {
+			_ = model.UpdateUsageAnomalyNotify(ev.Id, status, 0)
+		}
+	}
+	return nil
+}
+
+func isUsageRule(rule usageanomaly.Rule) bool {
+	for _, r := range usageAnomalyUsageRules {
+		if r == string(rule) {
+			return true
+		}
+	}
+	return false
+}
+
+// formatUsageAnomalyMessages 同一用户同一轮的发现合成一条消息；超过 5 个用户时整轮合成一条，避免刷屏。
+func formatUsageAnomalyMessages(cfg usageanomaly.Config, findings []usageanomaly.Finding, mention string) []string {
+	site := strings.TrimPrefix(strings.TrimPrefix(system_setting.ServerAddress, "https://"), "http://")
+	type group struct {
+		userID   int
+		username string
+		top      usageanomaly.Severity
+		items    []usageanomaly.Finding
+	}
+	var groups []*group
+	byUser := map[int]*group{}
+	for _, f := range findings {
+		g := byUser[f.UserID]
+		if g == nil {
+			g = &group{userID: f.UserID, username: f.Username}
+			byUser[f.UserID] = g
+			groups = append(groups, g)
+		}
+		if usageanomaly.SeverityRank(f.Severity) > usageanomaly.SeverityRank(g.top) {
+			g.top = f.Severity
+		}
+		g.items = append(g.items, f)
+	}
+
+	if len(groups) > 5 {
+		var b strings.Builder
+		tail := ""
+		fmt.Fprintf(&b, "🚨 用量异常：%d 个用户 %d 条 · %s\n", len(groups), len(findings), site)
+		for i, f := range findings {
+			if f.Severity == usageanomaly.SeverityCritical && mention != "" {
+				tail = "\n" + mention
+			}
+			if i < 15 {
+				fmt.Fprintf(&b, "%s %s｜%s｜%s\n", severityIcon(f.Severity), f.Username, UsageAnomalyRuleLabel(string(f.Rule)), f.Summary)
+			}
+		}
+		if len(findings) > 15 {
+			fmt.Fprintf(&b, "……其余 %d 条见后台\n", len(findings)-15)
+		}
+		return []string{strings.TrimRight(b.String(), "\n") + tail}
+	}
+
+	msgs := make([]string, 0, len(groups))
+	for _, g := range groups {
+		var b strings.Builder
+		fmt.Fprintf(&b, "%s %s · 用量异常\n站点：%s\n用户：%s (#%d)\n", severityIcon(g.top), severityLabel(g.top), site, g.username, g.userID)
+		for _, f := range g.items {
+			start := time.Unix(f.WindowStart, 0).In(cfg.Location).Format("01-02 15:04")
+			end := time.Unix(f.WindowEnd, 0).In(cfg.Location).Format("15:04")
+			fmt.Fprintf(&b, "· [%s] %s（%s–%s）\n", UsageAnomalyRuleLabel(string(f.Rule)), f.Summary, start, end)
+		}
+		msg := strings.TrimRight(b.String(), "\n")
+		if g.top == usageanomaly.SeverityCritical && mention != "" {
+			msg += "\n" + mention
+		}
+		msgs = append(msgs, msg)
+	}
+	return msgs
+}
+
+func severityIcon(s usageanomaly.Severity) string {
+	switch s {
+	case usageanomaly.SeverityCritical:
+		return "🚨"
+	case usageanomaly.SeverityWarn:
+		return "⚠️"
+	}
+	return "ℹ️"
+}
+
+func severityLabel(s usageanomaly.Severity) string {
+	switch s {
+	case usageanomaly.SeverityCritical:
+		return "严重"
+	case usageanomaly.SeverityWarn:
+		return "警告"
+	}
+	return "提示"
+}
+
+type usageAnomalyNotifier struct {
+	token       string
+	chatID      string
+	mention     string
+	minSeverity usageanomaly.Severity
+	client      *http.Client
+}
+
+func newUsageAnomalyNotifier() *usageAnomalyNotifier {
+	var mentions []string
+	for _, m := range strings.Split(os.Getenv("USAGE_ANOMALY_TG_MENTION"), ",") {
+		if m = strings.TrimSpace(m); m != "" {
+			mentions = append(mentions, m)
+		}
+	}
+	minSev := usageanomaly.Severity(strings.ToLower(common.GetEnvOrDefaultString("USAGE_ANOMALY_NOTIFY_MIN_SEVERITY", "warn")))
+	if usageanomaly.SeverityRank(minSev) == 0 {
+		minSev = usageanomaly.SeverityWarn
+	}
+	return &usageAnomalyNotifier{
+		token:       strings.TrimSpace(os.Getenv("USAGE_ANOMALY_TG_BOT_TOKEN")),
+		chatID:      strings.TrimSpace(os.Getenv("USAGE_ANOMALY_TG_CHAT_ID")),
+		mention:     strings.Join(mentions, " "),
+		minSeverity: minSev,
+		client:      &http.Client{Timeout: 15 * time.Second, Transport: &http.Transport{Proxy: http.ProxyFromEnvironment}},
+	}
+}
+
+func (n *usageAnomalyNotifier) enabled() bool {
+	return n.token != "" && n.chatID != ""
+}
+
+func (n *usageAnomalyNotifier) send(messages []string) error {
+	for _, text := range messages {
+		form := url.Values{"chat_id": {n.chatID}, "text": {text}, "disable_web_page_preview": {"true"}}
+		resp, err := n.client.PostForm(usageAnomalyTelegramAPI+"/bot"+n.token+"/sendMessage", form)
+		if err != nil {
+			// 错误信息里带着请求 URL，要把 bot token 抹掉再记日志
+			return fmt.Errorf("%s", strings.ReplaceAll(err.Error(), n.token, "***"))
+		}
+		body, _ := io.ReadAll(io.LimitReader(resp.Body, 2048))
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			return fmt.Errorf("telegram status %d: %s", resp.StatusCode, strings.ReplaceAll(string(body), n.token, "***"))
+		}
+	}
+	return nil
+}
+
+func mapKeys(m map[int]bool) []int {
+	out := make([]int, 0, len(m))
+	for k := range m {
+		out = append(out, k)
+	}
+	return out
+}
+
+func truncateRunes(s string, n int) string {
+	r := []rune(s)
+	if len(r) <= n {
+		return s
+	}
+	return string(r[:n])
+}

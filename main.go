@@ -114,6 +114,9 @@ func main() {
 	// 数据看板
 	go model.UpdateQuotaData()
 
+	// 用量异常监测（防盗刷，仅主节点；读 quota_data 与审计日志，推送 Telegram）
+	service.StartUsageAnomalyMonitor()
+
 	// 渠道日用量统计（内存累计 → 周期落库，供渠道「最近 N 天消耗」读取）
 	go model.UpdateChannelDailyUsage()
 

@@ -5161,6 +5161,8 @@
     "View the generated image": "Просмотр сгенерированного изображения",
     "View your topup transaction records and payment history": "Просмотреть записи о пополнении счета и историю платежей",
     "Viewed channel key {{name}} (ID: {{id}})": "Просмотрен ключ канала {{name}} (ID: {{id}})",
+    "Viewed the full key of token {{name}} (ID: {{id}})": "Viewed the full key of token {{name}} (ID: {{id}})",
+    "Viewed the full keys of {{count}} tokens": "Viewed the full keys of {{count}} tokens",
     "Violation Code": "Код нарушения",
     "Violation deduction amount": "Сумма вычета за нарушение",
     "Violation Fee": "Штраф за нарушение",

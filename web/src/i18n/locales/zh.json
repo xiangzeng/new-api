@@ -5161,6 +5161,8 @@
     "View the generated image": "查看生成的图片",
     "View your topup transaction records and payment history": "查看您的充值交易记录和付款历史",
     "Viewed channel key {{name}} (ID: {{id}})": "查看渠道密钥 {{name}}（ID: {{id}}）",
+    "Viewed the full key of token {{name}} (ID: {{id}})": "查看了令牌 {{name}} 的完整 Key（ID: {{id}}）",
+    "Viewed the full keys of {{count}} tokens": "查看了 {{count}} 个令牌的完整 Key",
     "Violation Code": "违规代码",
     "Violation deduction amount": "违规扣费金额",
     "Violation Fee": "违规扣费",

@@ -220,6 +220,11 @@ func GetTokenKey(c *gin.Context) {
 		common.ApiError(c, err)
 		return
 	}
+	// 查看完整 Key 记审计：用量异常监测据此识别「新 IP 登录后立刻取 Key」
+	recordUserSecurityAudit(c, userId, "token.key_view", map[string]interface{}{
+		"name": token.Name,
+		"id":   token.Id,
+	})
 	common.ApiSuccess(c, gin.H{
 		"key": token.GetFullKey(),
 	})
@@ -510,8 +515,16 @@ func GetTokenKeysBatch(c *gin.Context) {
 		return
 	}
 	keysMap := make(map[int]string)
+	ids := make([]int, 0, len(tokens))
 	for _, t := range tokens {
 		keysMap[t.Id] = t.GetFullKey()
+		ids = append(ids, t.Id)
+	}
+	if len(ids) > 0 {
+		recordUserSecurityAudit(c, userId, "token.key_view_batch", map[string]interface{}{
+			"count": len(ids),
+			"ids":   ids,
+		})
 	}
 	common.ApiSuccess(c, gin.H{"keys": keysMap})
 }

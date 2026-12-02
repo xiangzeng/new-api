@@ -5161,6 +5161,8 @@
     "View the generated image": "Xem ảnh đã tạo",
     "View your topup transaction records and payment history": "Xem lịch sử giao dịch nạp tiền và lịch sử thanh toán của bạn",
     "Viewed channel key {{name}} (ID: {{id}})": "Đã xem khóa kênh {{name}} (ID: {{id}})",
+    "Viewed the full key of token {{name}} (ID: {{id}})": "Viewed the full key of token {{name}} (ID: {{id}})",
+    "Viewed the full keys of {{count}} tokens": "Viewed the full keys of {{count}} tokens",
     "Violation Code": "Mã vi phạm",
     "Violation deduction amount": "Số tiền trừ vi phạm",
     "Violation Fee": "Phí vi phạm",
