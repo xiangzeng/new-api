@@ -64,8 +64,10 @@ type userStats struct {
 	modelRecent map[string]int64
 	rawRecent   map[string]int64 // 近期窗口按原始模型名，用于展示具体版本
 	modelToday  map[string]int64
+	rawToday    map[string]int64 // 今天按原始模型名，看板下钻用
 	tokenBase   map[int]int64
 	tokenRecent map[int]int64
+	tokenToday  map[int]int64
 	activeDays  map[int64]bool
 }
 
@@ -76,8 +78,10 @@ func newUserStats() *userStats {
 		modelRecent: map[string]int64{},
 		rawRecent:   map[string]int64{},
 		modelToday:  map[string]int64{},
+		rawToday:    map[string]int64{},
 		tokenBase:   map[int]int64{},
 		tokenRecent: map[int]int64{},
+		tokenToday:  map[int]int64{},
 		activeDays:  map[int64]bool{},
 	}
 }
@@ -130,10 +134,8 @@ func isWeekend(d time.Weekday) bool {
 	return d == time.Saturday || d == time.Sunday
 }
 
-// Detect 对给定时刻跑一遍用量类规则。rows 至少要覆盖 [今天 0 点 - BaselineDays 天, now]。
-// tokenCreated 是令牌创建时间（可为空），只用于证据展示。
-func Detect(now time.Time, cfg Config, users map[int]User, tokenCreated map[int]int64, rows []Usage) []Finding {
-	tf := newTimeFrame(now, cfg)
+// collectStats 把小时用量按用户汇总成检测和看板共用的统计；同时返回全站各模型系列的基线金额。
+func collectStats(tf timeFrame, rows []Usage) (map[int]*userStats, map[string]int64) {
 	stats := map[int]*userStats{}
 	globalModelBase := map[string]int64{}
 	for _, r := range rows {
@@ -157,6 +159,8 @@ func Detect(now time.Time, cfg Config, users map[int]User, tokenCreated map[int]
 			}
 		} else {
 			s.modelToday[model] += r.Quota
+			s.rawToday[r.Model] += r.Quota
+			s.tokenToday[r.TokenID] += r.Quota
 		}
 		if r.Hour >= tf.recentStart {
 			s.modelRecent[model] += r.Quota
@@ -164,6 +168,14 @@ func Detect(now time.Time, cfg Config, users map[int]User, tokenCreated map[int]
 			s.tokenRecent[r.TokenID] += r.Quota
 		}
 	}
+	return stats, globalModelBase
+}
+
+// Detect 对给定时刻跑一遍用量类规则。rows 至少要覆盖 [今天 0 点 - BaselineDays 天, now]。
+// tokenCreated 是令牌创建时间（可为空），只用于证据展示。
+func Detect(now time.Time, cfg Config, users map[int]User, tokenCreated map[int]int64, rows []Usage) []Finding {
+	tf := newTimeFrame(now, cfg)
+	stats, globalModelBase := collectStats(tf, rows)
 
 	var findings []Finding
 	globalBaseTotal := sumMap(globalModelBase)

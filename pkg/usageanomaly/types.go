@@ -110,6 +110,12 @@ type Config struct {
 	CriticalMultiplier float64
 	CriticalMinUSD     float64
 
+	// 看板「偏离」：今天截至此刻 ≥ 平时同一时刻 × DeviationRatio，且多出 ≥ DeviationMinUSD。
+	// 平时同一时刻不足 DeviationFloorUSD 时按它算，免得小号几块钱就显示几十倍。
+	DeviationRatio    float64
+	DeviationMinUSD   float64
+	DeviationFloorUSD float64
+
 	// 审计类
 	KeyViewAfterLoginS  int64 // 新 IP 登录后多少秒内查看完整 Key 视为可疑
 	TargetUpdateWindowS int64 // 管理员改过某用户资料后多少秒内该用户新 IP 登录升为 critical
@@ -152,6 +158,10 @@ func DefaultConfig() Config {
 
 		CriticalMultiplier: 5,
 		CriticalMinUSD:     200,
+
+		DeviationRatio:    2,
+		DeviationMinUSD:   20,
+		DeviationFloorUSD: 5,
 
 		KeyViewAfterLoginS:  2 * 3600,
 		TargetUpdateWindowS: 24 * 3600,

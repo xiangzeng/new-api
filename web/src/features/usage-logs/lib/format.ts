@@ -451,6 +451,12 @@ const AUDIT_TEMPLATES: Record<string, string> = {
   // API keys
   'token.key_view': 'Viewed the full key of token {{name}} (ID: {{id}})',
   'token.key_view_batch': 'Viewed the full keys of {{count}} tokens',
+  // Usage monitor
+  'usage_anomaly.resolve':
+    'Marked usage alert #{{id}} for {{username}} as handled',
+  'usage_anomaly.false_positive':
+    'Marked usage alert #{{id}} for {{username}} as a false positive',
+  'usage_anomaly.reopen': 'Reopened usage alert #{{id}} for {{username}}',
   // Prefill groups
   'prefill_group.create': 'Created a prefill group',
   'prefill_group.update': 'Updated a prefill group',

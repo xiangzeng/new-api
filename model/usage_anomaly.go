@@ -88,6 +88,20 @@ func LastUsageAnomalyNotifiedAt(userId int, rules []string) (int64, error) {
 
 // LoadUsageForAnomaly 读 [start, end) 内的小时用量，按用户 / 模型 / 令牌 / 小时汇总（合并渠道、分组、节点维度）。
 func LoadUsageForAnomaly(start, end int64) ([]usageanomaly.Usage, error) {
+	return loadAnomalyUsage(start, end, 0, true)
+}
+
+// LoadUsageOverviewForAnomaly 看板总览用：按用户 / 模型 / 小时汇总，不分令牌，行数少一截。
+func LoadUsageOverviewForAnomaly(start, end int64) ([]usageanomaly.Usage, error) {
+	return loadAnomalyUsage(start, end, 0, false)
+}
+
+// LoadUserUsageForAnomaly 单个用户的小时用量（按令牌汇总），看板用户画像用。
+func LoadUserUsageForAnomaly(userId int, start, end int64) ([]usageanomaly.Usage, error) {
+	return loadAnomalyUsage(start, end, userId, true)
+}
+
+func loadAnomalyUsage(start, end int64, userId int, byToken bool) ([]usageanomaly.Usage, error) {
 	type row struct {
 		UserId    int
 		ModelName string
@@ -96,12 +110,18 @@ func LoadUsageForAnomaly(start, end int64) ([]usageanomaly.Usage, error) {
 		Quota     int64
 		Count     int64
 	}
+	cols := "user_id, model_name, created_at"
+	if byToken {
+		cols = "user_id, model_name, token_id, created_at"
+	}
+	query := DB.Table("quota_data").
+		Select(cols+", sum(quota) as quota, sum(count) as count").
+		Where("created_at >= ? AND created_at < ?", start, end)
+	if userId > 0 {
+		query = query.Where("user_id = ?", userId)
+	}
 	var rows []row
-	err := DB.Table("quota_data").
-		Select("user_id, model_name, token_id, created_at, sum(quota) as quota, sum(count) as count").
-		Where("created_at >= ? AND created_at < ?", start, end).
-		Group("user_id, model_name, token_id, created_at").
-		Scan(&rows).Error
+	err := query.Group(cols).Scan(&rows).Error
 	if err != nil {
 		return nil, err
 	}
@@ -163,6 +183,145 @@ func LoadTokenCreatedForAnomaly(ids []int) (map[int]int64, error) {
 		}
 	}
 	return out, nil
+}
+
+// UsageAnomalyTokenInfo 看板展示用的令牌信息。
+type UsageAnomalyTokenInfo struct {
+	Name        string `json:"name"`
+	CreatedTime int64  `json:"created_time"`
+	Deleted     bool   `json:"deleted"`
+}
+
+// LoadTokenInfoForAnomaly 读令牌名称与创建时间（含已删除令牌）。
+func LoadTokenInfoForAnomaly(ids []int) (map[int]UsageAnomalyTokenInfo, error) {
+	out := map[int]UsageAnomalyTokenInfo{}
+	if len(ids) == 0 {
+		return out, nil
+	}
+	var tokens []Token
+	if err := DB.Unscoped().Select("id, name, created_time, deleted_at").Where("id IN ?", ids).Find(&tokens).Error; err != nil {
+		return nil, err
+	}
+	for _, t := range tokens {
+		out[t.Id] = UsageAnomalyTokenInfo{Name: t.Name, CreatedTime: t.CreatedTime, Deleted: t.DeletedAt.Valid}
+	}
+	return out, nil
+}
+
+// UsageAnomalyEventQuery 预警列表的筛选条件；Status < 0 表示全部状态。
+type UsageAnomalyEventQuery struct {
+	Status   int
+	Severity string
+	Rule     string
+	Keyword  string // 用户名模糊匹配
+	UserId   int
+}
+
+// usageAnomalySeverityOrder 严重 → 警告 → 提示，三库通用的 CASE 排序。
+const usageAnomalySeverityOrder = "CASE severity WHEN 'critical' THEN 0 WHEN 'warn' THEN 1 ELSE 2 END"
+
+// ListUsageAnomalyEvents 分页查询预警：严重的排前面，同级别按时间倒序。
+func ListUsageAnomalyEvents(q UsageAnomalyEventQuery, offset, limit int) ([]UsageAnomalyEvent, int64, error) {
+	query := DB.Model(&UsageAnomalyEvent{})
+	if q.Status >= 0 {
+		query = query.Where("status = ?", q.Status)
+	}
+	if q.Severity != "" {
+		query = query.Where("severity = ?", q.Severity)
+	}
+	if q.Rule != "" {
+		query = query.Where("rule = ?", q.Rule)
+	}
+	if q.UserId > 0 {
+		query = query.Where("user_id = ?", q.UserId)
+	}
+	if q.Keyword != "" {
+		query = query.Where("username LIKE ?", "%"+q.Keyword+"%")
+	}
+	var total int64
+	if err := query.Count(&total).Error; err != nil {
+		return nil, 0, err
+	}
+	var events []UsageAnomalyEvent
+	err := query.Order(usageAnomalySeverityOrder).Order("id desc").Offset(offset).Limit(limit).Find(&events).Error
+	return events, total, err
+}
+
+// UsageAnomalySeverityStat 某个级别的预警数量。
+type UsageAnomalySeverityStat struct {
+	Severity string `json:"severity"`
+	Count    int64  `json:"count"`
+	Oldest   int64  `json:"oldest"`
+}
+
+// UsageAnomalyOpenStats 待处理预警按级别统计（含最早一条的时间）。
+func UsageAnomalyOpenStats() ([]UsageAnomalySeverityStat, error) {
+	var stats []UsageAnomalySeverityStat
+	err := DB.Model(&UsageAnomalyEvent{}).
+		Select("severity, count(*) as count, min(created_at) as oldest").
+		Where("status = ?", UsageAnomalyStatusOpen).
+		Group("severity").Scan(&stats).Error
+	return stats, err
+}
+
+// UsageAnomalyNewStats since 之后新增的预警按级别统计。
+func UsageAnomalyNewStats(since int64) ([]UsageAnomalySeverityStat, error) {
+	var stats []UsageAnomalySeverityStat
+	err := DB.Model(&UsageAnomalyEvent{}).
+		Select("severity, count(*) as count, min(created_at) as oldest").
+		Where("created_at >= ?", since).
+		Group("severity").Scan(&stats).Error
+	return stats, err
+}
+
+// UsageAnomalyOpenCountsByUser 每个用户的待处理预警数，按级别分开。
+func UsageAnomalyOpenCountsByUser() (map[int]map[string]int64, error) {
+	type row struct {
+		UserId   int
+		Severity string
+		Count    int64
+	}
+	var rows []row
+	err := DB.Model(&UsageAnomalyEvent{}).
+		Select("user_id, severity, count(*) as count").
+		Where("status = ?", UsageAnomalyStatusOpen).
+		Group("user_id, severity").Scan(&rows).Error
+	if err != nil {
+		return nil, err
+	}
+	out := map[int]map[string]int64{}
+	for _, r := range rows {
+		if out[r.UserId] == nil {
+			out[r.UserId] = map[string]int64{}
+		}
+		out[r.UserId][r.Severity] = r.Count
+	}
+	return out, nil
+}
+
+// ErrUsageAnomalyEventNotFound 预警不存在。
+var ErrUsageAnomalyEventNotFound = errors.New("usage anomaly event not found")
+
+// HandleUsageAnomalyEvent 标记预警的处理状态；改回待处理时清空处理人与备注。
+func HandleUsageAnomalyEvent(id int, status int, handledBy string, note string, at int64) (*UsageAnomalyEvent, error) {
+	var ev UsageAnomalyEvent
+	if err := DB.First(&ev, "id = ?", id).Error; err != nil {
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return nil, ErrUsageAnomalyEventNotFound
+		}
+		return nil, err
+	}
+	updates := map[string]interface{}{"status": status, "handled_by": handledBy, "handled_at": at, "note": note}
+	if status == UsageAnomalyStatusOpen {
+		updates = map[string]interface{}{"status": status, "handled_by": "", "handled_at": int64(0), "note": ""}
+	}
+	if err := DB.Model(&ev).Updates(updates).Error; err != nil {
+		return nil, err
+	}
+	if err := DB.First(&ev, "id = ?", id).Error; err != nil {
+		return nil, err
+	}
+	return &ev, nil
 }
 
 // LoadAuditEventsForAnomaly 读 since 之后的管理审计与登录日志。

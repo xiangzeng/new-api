@@ -373,6 +373,15 @@ func SetApiRouter(router *gin.Engine) {
 		dataRoute.GET("/flow", middleware.AdminAuth(), controller.GetAllFlowQuotaDates)
 		dataRoute.GET("/flow/self", middleware.UserAuth(), controller.GetUserFlowQuotaDates)
 
+		usageAnomalyRoute := apiRouter.Group("/usage_anomaly")
+		usageAnomalyRoute.Use(middleware.AdminAuth())
+		{
+			usageAnomalyRoute.GET("/overview", controller.GetUsageAnomalyOverview)
+			usageAnomalyRoute.GET("/users/:id", controller.GetUsageAnomalyUserProfile)
+			usageAnomalyRoute.GET("/events", controller.GetUsageAnomalyEvents)
+			usageAnomalyRoute.PUT("/events/:id", controller.HandleUsageAnomalyEvent)
+		}
+
 		invitationRoute := apiRouter.Group("/invitation")
 		invitationRoute.Use(middleware.AdminAuth())
 		{

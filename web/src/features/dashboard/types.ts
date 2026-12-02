@@ -272,3 +272,165 @@ export interface FAQItem {
   question: string
   answer: string
 }
+
+// ============================================================================
+// Usage Monitor (anti-abuse) Types
+// ============================================================================
+
+export type AnomalySeverity = 'critical' | 'warn' | 'info'
+
+export type AnomalySeverityCounts = Partial<Record<AnomalySeverity, number>>
+
+/** Which kind of past days the "usual" baseline is computed from. */
+export type MonitorDayType = 'weekday' | 'weekend' | 'all'
+
+export interface MonitorDailyQuota {
+  date: string
+  quota: number
+  weekend: boolean
+}
+
+export interface MonitorShareEntry {
+  name: string
+  quota: number
+  share: number
+}
+
+export interface MonitorUserSummary {
+  user_id: number
+  username: string
+  role: number
+  created_at: number
+  active_days: number
+  baseline_ready: boolean
+  day_type: MonitorDayType
+  last7: MonitorDailyQuota[]
+  today: number
+  usual_day: number
+  usual_day_max: number
+  usual_so_far: number
+  deviation: number
+  deviating: boolean
+  today_families: MonitorShareEntry[] | null
+  usual_families: MonitorShareEntry[] | null
+  new_families: string[] | null
+}
+
+export interface MonitorOverview {
+  generated_at: number
+  day_type: MonitorDayType
+  today_total: number
+  usual_so_far_total: number
+  active_today: number
+  deviating_users: number
+  users: MonitorUserSummary[] | null
+}
+
+export interface MonitorSeverityStat {
+  severity: AnomalySeverity
+  count: number
+  oldest: number
+}
+
+export interface MonitorOverviewData {
+  overview: MonitorOverview
+  open: Partial<Record<AnomalySeverity, MonitorSeverityStat>>
+  today_new: AnomalySeverityCounts
+  open_alerts_by_user: Record<string, AnomalySeverityCounts>
+}
+
+/** 0 = open, 1 = resolved, 2 = false positive */
+export type AnomalyEventStatus = 0 | 1 | 2
+
+export type AnomalyStatusFilter = 'open' | 'resolved' | 'false_positive' | 'all'
+
+export interface AnomalyEvent {
+  id: number
+  dedupe_key: string
+  user_id: number
+  username: string
+  rule: string
+  severity: AnomalySeverity
+  summary: string
+  evidence: string
+  observed_quota: number
+  baseline_quota: number
+  window_start: number
+  window_end: number
+  notify_status: number
+  notified_at: number
+  status: AnomalyEventStatus
+  handled_by: string
+  handled_at: number
+  note: string
+  created_at: number
+}
+
+export interface AnomalyEventPage {
+  page: number
+  page_size: number
+  total: number
+  items: AnomalyEvent[] | null
+}
+
+export interface AnomalyEventQuery {
+  status: AnomalyStatusFilter
+  severity?: AnomalySeverity | ''
+  rule?: string
+  keyword?: string
+  user_id?: number
+  p: number
+  page_size: number
+}
+
+export interface MonitorWeekdayQuota {
+  weekday: number
+  median: number
+  max: number
+  today: boolean
+}
+
+export interface MonitorHourQuota {
+  hour: number
+  usual: number
+  today: number
+}
+
+export interface MonitorFamilyCompare {
+  family: string
+  base_quota: number
+  base_share: number
+  today_quota: number
+  today_share: number
+  new: boolean
+}
+
+export interface MonitorTokenUsage {
+  token_id: number
+  base_quota: number
+  today_quota: number
+  new: boolean
+}
+
+export interface MonitorProfile {
+  summary: MonitorUserSummary
+  weekdays: MonitorWeekdayQuota[]
+  hours: MonitorHourQuota[]
+  families: MonitorFamilyCompare[] | null
+  today_models: MonitorShareEntry[] | null
+  daily: MonitorDailyQuota[]
+  usual_workday: number
+  usual_weekend: number
+  tokens: MonitorTokenUsage[] | null
+}
+
+export interface MonitorTokenInfo {
+  name: string
+  created_time: number
+  deleted: boolean
+}
+
+export interface MonitorProfileData {
+  profile: MonitorProfile
+  tokens: Record<string, MonitorTokenInfo>
+}

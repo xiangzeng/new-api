@@ -81,3 +81,81 @@ func TestLoadAuditEventsAndKnownIPs(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, map[int]map[string]bool{1: {"1.1.1.1": true}}, known)
 }
+
+func TestUsageAnomalyEventListStatsAndHandle(t *testing.T) {
+	setupUsageAnomalyTables(t)
+	events := []UsageAnomalyEvent{
+		{DedupeKey: "a", UserId: 1, Username: "alice", Rule: "daily_spike", Severity: "warn"},
+		{DedupeKey: "b", UserId: 2, Username: "bob", Rule: "model_shift", Severity: "critical"},
+		{DedupeKey: "c", UserId: 1, Username: "alice", Rule: "admin_op", Severity: "info"},
+		{DedupeKey: "d", UserId: 2, Username: "bob", Rule: "token_shift", Severity: "warn"},
+	}
+	for i := range events {
+		inserted, err := InsertUsageAnomalyEventIfAbsent(&events[i])
+		require.NoError(t, err)
+		require.True(t, inserted)
+	}
+
+	list, total, err := ListUsageAnomalyEvents(UsageAnomalyEventQuery{Status: UsageAnomalyStatusOpen}, 0, 10)
+	require.NoError(t, err)
+	assert.Equal(t, int64(4), total)
+	// 严重在前，同级别新的在前
+	assert.Equal(t, []string{"b", "d", "a", "c"}, []string{list[0].DedupeKey, list[1].DedupeKey, list[2].DedupeKey, list[3].DedupeKey})
+
+	list, total, err = ListUsageAnomalyEvents(UsageAnomalyEventQuery{Status: -1, Keyword: "ali", Severity: "warn"}, 0, 10)
+	require.NoError(t, err)
+	assert.Equal(t, int64(1), total)
+	assert.Equal(t, "a", list[0].DedupeKey)
+
+	handled, err := HandleUsageAnomalyEvent(events[1].Id, UsageAnomalyStatusFalsePositive, "root", "客户本人", 1_790_000_100)
+	require.NoError(t, err)
+	assert.Equal(t, UsageAnomalyStatusFalsePositive, handled.Status)
+	assert.Equal(t, "root", handled.HandledBy)
+	assert.Equal(t, "客户本人", handled.Note)
+
+	stats, err := UsageAnomalyOpenStats()
+	require.NoError(t, err)
+	bySeverity := map[string]int64{}
+	for _, s := range stats {
+		bySeverity[s.Severity] = s.Count
+	}
+	assert.Equal(t, map[string]int64{"warn": 2, "info": 1}, bySeverity)
+
+	perUser, err := UsageAnomalyOpenCountsByUser()
+	require.NoError(t, err)
+	assert.Equal(t, map[int]map[string]int64{1: {"warn": 1, "info": 1}, 2: {"warn": 1}}, perUser)
+
+	reopened, err := HandleUsageAnomalyEvent(events[1].Id, UsageAnomalyStatusOpen, "root", "ignored", 1_790_000_200)
+	require.NoError(t, err)
+	assert.Equal(t, UsageAnomalyStatusOpen, reopened.Status)
+	assert.Empty(t, reopened.HandledBy)
+	assert.Empty(t, reopened.Note)
+
+	_, err = HandleUsageAnomalyEvent(999, UsageAnomalyStatusResolved, "root", "", 1)
+	assert.ErrorIs(t, err, ErrUsageAnomalyEventNotFound)
+}
+
+func TestLoadUserUsageAndTokenInfoForAnomaly(t *testing.T) {
+	setupUsageAnomalyTables(t)
+	hour := int64(1_790_000_000 - 1_790_000_000%3600)
+	require.NoError(t, DB.Create(&[]QuotaData{
+		{UserID: 1, Username: "u", ModelName: "m", TokenID: 9, ChannelID: 1, CreatedAt: hour, Quota: 100, Count: 1},
+		{UserID: 1, Username: "u", ModelName: "m", TokenID: 8, ChannelID: 1, CreatedAt: hour, Quota: 30, Count: 1},
+		{UserID: 2, Username: "v", ModelName: "m", TokenID: 7, ChannelID: 1, CreatedAt: hour, Quota: 50, Count: 1},
+	}).Error)
+
+	overview, err := LoadUsageOverviewForAnomaly(hour, hour+3600)
+	require.NoError(t, err)
+	assert.Len(t, overview, 2) // 不分令牌：用户 1 的两个令牌合成一行
+
+	rows, err := LoadUserUsageForAnomaly(1, hour, hour+3600)
+	require.NoError(t, err)
+	assert.Len(t, rows, 2)
+
+	token := &Token{UserId: 1, Key: "ua-token-key-1", Name: "main", CreatedTime: 123}
+	require.NoError(t, DB.Create(token).Error)
+	require.NoError(t, DB.Delete(token).Error)
+	info, err := LoadTokenInfoForAnomaly([]int{token.Id})
+	require.NoError(t, err)
+	assert.Equal(t, UsageAnomalyTokenInfo{Name: "main", CreatedTime: 123, Deleted: true}, info[token.Id])
+}

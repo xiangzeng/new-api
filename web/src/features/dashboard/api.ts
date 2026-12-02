@@ -19,7 +19,13 @@ For commercial licensing, please contact support@quantumnous.com
 import { api } from '@/lib/api'
 
 import type {
+  AnomalyEvent,
+  AnomalyEventPage,
+  AnomalyEventQuery,
+  AnomalyEventStatus,
   FlowQuotaDataItem,
+  MonitorOverviewData,
+  MonitorProfileData,
   QuotaDataItem,
   UptimeGroupResult,
 } from './types'
@@ -88,6 +94,65 @@ export async function getFlowQuotaDates(
 export async function getUptimeStatus() {
   const res = await api.get<{ success: boolean; data: UptimeGroupResult[] }>(
     '/api/uptime/status'
+  )
+  return res.data
+}
+
+// ----------------------------------------------------------------------------
+// Usage Monitor (anti-abuse, admin only)
+// ----------------------------------------------------------------------------
+
+interface UsageMonitorResponse<T> {
+  success: boolean
+  message?: string
+  data?: T
+}
+
+const ANOMALY_STATUS_QUERY: Record<AnomalyEventQuery['status'], string> = {
+  open: '0',
+  resolved: '1',
+  false_positive: '2',
+  all: 'all',
+}
+
+export async function getUsageMonitorOverview() {
+  const res = await api.get<UsageMonitorResponse<MonitorOverviewData>>(
+    '/api/usage_anomaly/overview'
+  )
+  return res.data
+}
+
+export async function getUsageMonitorEvents(query: AnomalyEventQuery) {
+  const res = await api.get<UsageMonitorResponse<AnomalyEventPage>>(
+    '/api/usage_anomaly/events',
+    {
+      params: {
+        ...query,
+        status: ANOMALY_STATUS_QUERY[query.status],
+        severity: query.severity || undefined,
+        rule: query.rule || undefined,
+        keyword: query.keyword || undefined,
+        user_id: query.user_id || undefined,
+      },
+    }
+  )
+  return res.data
+}
+
+export async function getUsageMonitorProfile(userId: number) {
+  const res = await api.get<UsageMonitorResponse<MonitorProfileData>>(
+    `/api/usage_anomaly/users/${userId}`
+  )
+  return res.data
+}
+
+export async function handleUsageMonitorEvent(
+  id: number,
+  body: { status: AnomalyEventStatus; note: string }
+) {
+  const res = await api.put<UsageMonitorResponse<AnomalyEvent>>(
+    `/api/usage_anomaly/events/${id}`,
+    body
   )
   return res.data
 }
