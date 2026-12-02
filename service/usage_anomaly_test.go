@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/pkg/usageanomaly"
 	"github.com/stretchr/testify/assert"
@@ -110,4 +111,65 @@ func TestUsageAnomalyMonitorPersistsAndNotifiesOnce(t *testing.T) {
 	require.NoError(t, model.DB.Where("user_id = ? AND rule = ?", 6, "daily_spike").First(&otherSpike).Error)
 	assert.Equal(t, "info", otherSpike.Severity)
 	assert.Equal(t, model.UsageAnomalyNotifySkipped, otherSpike.NotifyStatus)
+}
+
+// 改监测规则一定推送（哪怕最低推送级别调成了 critical）；
+// 往回扫时才第一次扫到的旧审计记录只补记、不推送。
+func TestUsageAnomalyConfigChangeAlwaysPushed(t *testing.T) {
+	truncate(t)
+	require.NoError(t, model.DB.AutoMigrate(&model.QuotaData{}, &model.UsageAnomalyEvent{}, &model.Option{}))
+	t.Cleanup(func() {
+		model.DB.Exec("DELETE FROM usage_anomaly_events")
+		model.DB.Exec("DELETE FROM options")
+	})
+	common.OptionMapRWMutex.Lock()
+	previousOptions := common.OptionMap
+	common.OptionMap = map[string]string{}
+	common.OptionMapRWMutex.Unlock()
+	t.Cleanup(func() {
+		common.OptionMapRWMutex.Lock()
+		common.OptionMap = previousOptions
+		common.OptionMapRWMutex.Unlock()
+	})
+
+	fake := &fakeTelegram{}
+	srv := httptest.NewServer(http.HandlerFunc(fake.handler))
+	t.Cleanup(srv.Close)
+	prevAPI := usageAnomalyTelegramAPI
+	usageAnomalyTelegramAPI = srv.URL
+	t.Cleanup(func() { usageAnomalyTelegramAPI = prevAPI })
+	t.Setenv("USAGE_ANOMALY_TG_BOT_TOKEN", "test-token")
+	t.Setenv("USAGE_ANOMALY_TG_CHAT_ID", "42")
+
+	require.NoError(t, model.DB.Create(&model.User{Id: 1, Username: "root", Password: "x12345678", Role: common.RoleRootUser, Status: 1, AffCode: "ua-1"}).Error)
+	require.NoError(t, model.DB.Create(&model.User{Id: 31, Username: "ops", Password: "x12345678", Role: common.RoleAdminUser, Status: 1, AffCode: "ua-31"}).Error)
+	// 表里已有记录：不是首次上线的静默轮
+	require.NoError(t, model.DB.Create(&model.UsageAnomalyEvent{DedupeKey: "seed", Rule: "seed", Severity: "info"}).Error)
+
+	now := time.Now()
+	changes, err := UpdateUsageAnomalyConfig(map[string]any{"notify_min_severity": "critical", "admin_op.redemption.create": "push"}, "root", now)
+	require.NoError(t, err)
+	assert.Equal(t, []string{"管理操作「生成兑换码」 只进看板 → 推送", "最低推送级别 warn → critical"}, changes)
+	cfg, _, errs := usageAnomalyConfig()
+	require.Empty(t, errs)
+	assert.Equal(t, usageanomaly.SeverityCritical, cfg.NotifyMinSeverity)
+
+	model.RecordOperationAuditLog(1, "Updated usage alert rules", "9.9.9.9", usageanomaly.ActionConfigUpdate,
+		map[string]interface{}{"count": len(changes), "changes": changes}, nil, nil)
+	redemption := `{"op":{"action":"redemption.create","params":{"quota":"$100000"}}}`
+	require.NoError(t, model.DB.Create(&model.Log{UserId: 31, Username: "ops", Type: model.LogTypeManage, CreatedAt: now.Unix() - 3*3600, Other: redemption}).Error)
+	require.NoError(t, model.DB.Create(&model.Log{UserId: 31, Username: "ops", Type: model.LogTypeManage, CreatedAt: now.Unix() - 60, Other: redemption}).Error)
+
+	require.NoError(t, (&usageAnomalyMonitor{}).run(now))
+	msgs := fake.messages()
+	require.Len(t, msgs, 1)
+	assert.Contains(t, msgs[0], "监测规则被修改")
+	assert.Contains(t, msgs[0], "最低推送级别 warn → critical")
+
+	var events []model.UsageAnomalyEvent
+	require.NoError(t, model.DB.Where("rule = ?", "admin_op").Order("window_start asc").Find(&events).Error)
+	require.Len(t, events, 2)
+	assert.Equal(t, "warn", events[0].Severity)
+	assert.Equal(t, model.UsageAnomalyNotifySuppressed, events[0].NotifyStatus, "3 小时前的旧记录只补记")
+	assert.Equal(t, model.UsageAnomalyNotifySkipped, events[1].NotifyStatus, "低于最低推送级别")
 }

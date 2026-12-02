@@ -81,6 +81,37 @@ const (
 	RuleDistillLike Rule = "distill_like"
 	// RuleTakeover 用量异常（多花 / RPM 暴涨）与换人迹象同时出现，疑似账号或 Key 被盗用。
 	RuleTakeover Rule = "takeover"
+	// RuleConfigChange 有人改了监测规则。固定 critical、必推，不受任何配置影响：
+	// 防的就是管理员账号被盗后先把报警调松再动手。
+	RuleConfigChange Rule = "config_change"
+)
+
+// ActionConfigUpdate 修改监测规则时写入的审计动作。
+const ActionConfigUpdate = "usage_anomaly.config_update"
+
+// ActionLevel 一类事件怎么处理：推送（warn）、只进看板（info）、不记录。
+type ActionLevel string
+
+const (
+	LevelPush      ActionLevel = "push"
+	LevelDashboard ActionLevel = "dashboard"
+	LevelOff       ActionLevel = "off"
+)
+
+// AdminActionPolicy 一种管理操作的处理方式。
+// Identity 表示非 root 管理员对某个账号做了这件事后，这个账号再出现用量异常就算「换人迹象」。
+type AdminActionPolicy struct {
+	Level    ActionLevel
+	Identity bool
+}
+
+// Identity 信号种类，可在配置里单独关掉。
+const (
+	IdentityNewToken   = "new_token"
+	IdentityColdStart  = "cold_start"
+	IdentityAdminEdit  = "admin_change"
+	IdentityNewIPLogin = "new_ip_login"
+	IdentityKeyView    = "key_view"
 )
 
 // Finding 一条异常发现。
@@ -149,9 +180,46 @@ type Config struct {
 	// 看板「偏离」标黄的门槛：比自己平时同一时刻最高多出该金额；标红用 VolumeMinExcessUSD。
 	DeviationNoticeUSD float64
 
+	// 单独的用量异常是否也推送（warn）。默认都只进看板。
+	PushDailySpike  bool
+	PushRPMSpike    bool
+	PushDistillLike bool
+
+	// IdentityDisabled 关掉的换人迹象种类（Identity* 常量），不在里面的都算。
+	IdentityDisabled map[string]bool
+
 	// 审计类
 	KeyViewAfterLoginS  int64 // 新 IP 登录后多少秒内查看完整 Key 视为可疑
 	TargetUpdateWindowS int64 // 管理员改过某用户资料后多少秒内该用户新 IP 登录升为 critical
+	// AdminActions 每种管理操作的处理方式；不在表里的动作不关注。root 自己做的始终只进看板。
+	AdminActions map[string]AdminActionPolicy
+	// AdminNewIPLevel 管理员从没见过的 IP 登录：推送或只进看板。
+	AdminNewIPLevel ActionLevel
+
+	// 推送
+	NotifyMinSeverity Severity
+	NotifyMention     string // critical 消息末尾 @ 谁，空格分隔
+	NotifyCooldownS   int64  // 同一用户用量类 warn 的推送冷却
+}
+
+// DefaultAdminActions 默认的管理操作处理方式。
+// 本站是预付制，给客户发兑换码、加额度一次几万是日常业务，不算风控项，只进看板；
+// 改资料（可能改了密码）、启停提权、建删用户仍推送。
+func DefaultAdminActions() map[string]AdminActionPolicy {
+	return map[string]AdminActionPolicy{
+		"user.quota_add":      {Level: LevelDashboard},
+		"user.quota_override": {Level: LevelDashboard},
+		"redemption.create":   {Level: LevelDashboard},
+		"user.create":         {Level: LevelPush},
+		"user.update":         {Level: LevelPush, Identity: true},
+		"user.manage":         {Level: LevelPush, Identity: true},
+		"user.delete":         {Level: LevelPush},
+	}
+}
+
+// IdentityOn 该种换人迹象是否启用。
+func (c Config) IdentityOn(kind string) bool {
+	return !c.IdentityDisabled[kind]
 }
 
 // DefaultConfig 默认阈值（2026-12 按生产 10-05～12-02 数据回放调定）。
@@ -198,6 +266,11 @@ func DefaultConfig() Config {
 
 		KeyViewAfterLoginS:  2 * 3600,
 		TargetUpdateWindowS: 24 * 3600,
+		AdminActions:        DefaultAdminActions(),
+		AdminNewIPLevel:     LevelPush,
+
+		NotifyMinSeverity: SeverityWarn,
+		NotifyCooldownS:   6 * 3600,
 	}
 }
 

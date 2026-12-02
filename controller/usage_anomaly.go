@@ -8,6 +8,7 @@ import (
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/model"
+	"github.com/QuantumNous/new-api/pkg/usageanomaly"
 	"github.com/QuantumNous/new-api/service"
 	"github.com/gin-gonic/gin"
 )
@@ -153,4 +154,50 @@ func HandleUsageAnomalyEvent(c *gin.Context) {
 		"note":     note,
 	})
 	common.ApiSuccess(c, ev)
+}
+
+// GetUsageAnomalyConfig GET /api/usage_anomaly/config 监测规则的每一项：默认值、当前值、是否改过。管理员可看。
+func GetUsageAnomalyConfig(c *gin.Context) {
+	view := service.GetUsageAnomalyConfigView()
+	common.ApiSuccess(c, gin.H{
+		"fields":     view.Fields,
+		"updated_at": view.UpdatedAt,
+		"updated_by": view.UpdatedBy,
+		"can_edit":   c.GetInt("role") >= common.RoleRootUser,
+	})
+}
+
+// UpdateUsageAnomalyConfig PUT /api/usage_anomaly/config 只有 root 能改。
+// body.values 是全部改过的项（没列出的回到默认值）；有一项不合法就整体拒绝。
+// 每次实际修改都写审计日志，主节点据此推送「监测规则被修改」。
+func UpdateUsageAnomalyConfig(c *gin.Context) {
+	var req struct {
+		Values map[string]any `json:"values"`
+	}
+	if err := common.DecodeJson(c.Request.Body, &req); err != nil {
+		common.ApiErrorMsg(c, "invalid request body")
+		return
+	}
+	if req.Values == nil {
+		req.Values = map[string]any{}
+	}
+	changes, err := service.UpdateUsageAnomalyConfig(req.Values, c.GetString("username"), time.Now())
+	if err != nil {
+		common.ApiErrorMsg(c, err.Error())
+		return
+	}
+	if len(changes) > 0 {
+		recordManageAudit(c, usageanomaly.ActionConfigUpdate, map[string]interface{}{
+			"count":   len(changes),
+			"changes": changes,
+		})
+	}
+	view := service.GetUsageAnomalyConfigView()
+	common.ApiSuccess(c, gin.H{
+		"fields":     view.Fields,
+		"updated_at": view.UpdatedAt,
+		"updated_by": view.UpdatedBy,
+		"can_edit":   true,
+		"changes":    changes,
+	})
 }

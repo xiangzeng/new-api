@@ -33,7 +33,8 @@ type AuditEvent struct {
 	Params       map[string]any
 }
 
-// adminOpActions 盗刷前的典型动作：给账号加钱、造新号、改客户资料（含改密码）、提权。
+// adminOpActions 可配置处理方式的管理动作及其中文名：给账号加钱、造新号、改客户资料（含改密码）、提权。
+// 每种动作推送 / 只进看板 / 不记录由 Config.AdminActions 决定。
 var adminOpActions = map[string]string{
 	"user.quota_add":      "给用户加额度",
 	"user.quota_override": "直接改写用户额度",
@@ -46,8 +47,11 @@ var adminOpActions = map[string]string{
 
 // DetectAudit 对一段审计事件跑审计类规则。
 //
-//   - admin_op     上面列出的管理动作逐条报：root 做的报 info，其他管理员做的报 warn。
-//   - new_ip_login 登录 IP 所在网段（IPv4 /24、IPv6 /48）在该用户历史里没出现过：管理员报 warn；客户报 info，
+//   - admin_op     上面列出的管理动作按 Config.AdminActions 处理：推送报 warn、只进看板报 info、不记录跳过；
+//     root 做的一律 info。
+//   - config_change 有人改了监测规则：固定 critical。
+//   - new_ip_login 登录 IP 所在网段（IPv4 /24、IPv6 /48）在该用户历史里没出现过：管理员按 Config.AdminNewIPLevel
+//     报 warn 或 info；客户报 info，
 //     若 TargetUpdateWindowS 内有管理员改过该客户资料（典型的「改密码后冒充客户登录」）升为 critical。
 //     历史里一个 IP 都没有（首次登录）的客户不报。
 //   - key_view_after_new_ip 新 IP 登录后 KeyViewAfterLoginS 内查看了完整 Key：warn，登录本身是 critical 时也为 critical。
@@ -114,7 +118,9 @@ func DetectAudit(cfg Config, events []AuditEvent, knownIPs map[int]map[string]bo
 				DedupeKey:   fmt.Sprintf("audit:%d:%s", e.LogID, RuleNewIPLogin),
 			}
 			if role >= RoleAdmin {
-				f.Severity = SeverityWarn
+				if cfg.AdminNewIPLevel != LevelDashboard {
+					f.Severity = SeverityWarn
+				}
 				f.Summary = "管理员" + f.Summary
 			}
 			if upd, ok := lastTargetUpdate[e.UserID]; ok && e.CreatedAt-upd.CreatedAt <= cfg.TargetUpdateWindowS {
@@ -151,6 +157,10 @@ func DetectAudit(cfg Config, events []AuditEvent, knownIPs map[int]map[string]bo
 				})
 				continue
 			}
+			if e.Action == ActionConfigUpdate {
+				findings = append(findings, configChangeFinding(e, users))
+				continue
+			}
 			label, ok := adminOpActions[e.Action]
 			if !ok {
 				continue
@@ -158,9 +168,13 @@ func DetectAudit(cfg Config, events []AuditEvent, knownIPs map[int]map[string]bo
 			if e.TargetUserID > 0 && (e.Action == "user.update" || e.Action == "user.manage") {
 				lastTargetUpdate[e.TargetUserID] = e
 			}
+			policy, ok := cfg.AdminActions[e.Action]
+			if !ok || policy.Level == LevelOff {
+				continue
+			}
 			role := users[e.UserID].Role
 			sev := SeverityWarn
-			if role >= RoleRoot {
+			if role >= RoleRoot || policy.Level == LevelDashboard {
 				sev = SeverityInfo
 			}
 			target := ""
@@ -178,6 +192,7 @@ func DetectAudit(cfg Config, events []AuditEvent, knownIPs map[int]map[string]bo
 				Evidence: map[string]any{
 					"action": e.Action, "ip": e.IP, "log_id": e.LogID,
 					"target_user_id": e.TargetUserID, "params": e.Params,
+					"operator_root": role >= RoleRoot,
 				},
 				DedupeKey: fmt.Sprintf("audit:%d:%s", e.LogID, RuleAdminOp),
 			})
@@ -186,41 +201,81 @@ func DetectAudit(cfg Config, events []AuditEvent, knownIPs map[int]map[string]bo
 	return findings
 }
 
-// identityAdminActions 会让「之后用这个账号的人」可能已经换了的管理动作。
-var identityAdminActions = map[string]bool{
-	"user.update": true, "user.manage": true, "user.quota_add": true, "user.quota_override": true,
-}
-
-// IdentitySignalsFromAudit 从审计类发现里取出「换人迹象」，交给 Detect 和用量异常对照：
-//   - 管理员从没见过的 IP 登录，或客户在管理员改过账号后从新 IP 登录（new_ip_login，warn 及以上）；
+// IdentitySignalsFromAudit 从审计类发现里取出「换人迹象」，交给 Detect 和用量异常对照（每种都可在配置里关掉）：
+//   - 管理员从没见过的 IP 登录，或客户在管理员改过账号后从新 IP 登录（new_ip_login）；
 //     客户单纯换个 IP 登录不算：回放 59 天客户新 IP 登录有 119 次，大多是家宽 / 代理换 IP。
 //   - 新 IP 登录后查看完整 Key（key_view）；
-//   - 非 root 管理员改过这个账号的资料 / 状态，或给它加过额度（admin_change）。
-//     root 的日常操作（给客户充值、改资料）不算，否则客户充完值一用量大就会误报。
-func IdentitySignalsFromAudit(findings []Finding) []IdentitySignal {
+//   - 非 root 管理员对这个账号做了 Config.AdminActions 里标了 Identity 的操作（admin_change），默认是改资料、启停提权。
+//     root 的日常操作不算；发兑换码、加额度默认也不算，否则客户充完值一用量大就会误报。
+func IdentitySignalsFromAudit(cfg Config, findings []Finding) []IdentitySignal {
 	var out []IdentitySignal
 	for _, f := range findings {
 		switch f.Rule {
 		case RuleNewIPLogin:
-			if f.Severity == SeverityInfo {
+			role, _ := f.Evidence["role"].(int)
+			if !cfg.IdentityOn(IdentityNewIPLogin) || (role < RoleAdmin && f.Severity != SeverityCritical) {
 				continue
 			}
-			out = append(out, IdentitySignal{UserID: f.UserID, Kind: "new_ip_login", At: f.WindowStart, Summary: f.Summary})
+			out = append(out, IdentitySignal{UserID: f.UserID, Kind: IdentityNewIPLogin, At: f.WindowStart, Summary: f.Summary})
 		case RuleKeyView:
-			out = append(out, IdentitySignal{UserID: f.UserID, Kind: "key_view", At: f.WindowEnd, Summary: f.Summary})
+			if !cfg.IdentityOn(IdentityKeyView) {
+				continue
+			}
+			out = append(out, IdentitySignal{UserID: f.UserID, Kind: IdentityKeyView, At: f.WindowEnd, Summary: f.Summary})
 		case RuleAdminOp:
-			if f.Severity == SeverityInfo {
+			if !cfg.IdentityOn(IdentityAdminEdit) {
+				continue
+			}
+			if root, _ := f.Evidence["operator_root"].(bool); root {
 				continue
 			}
 			target, _ := f.Evidence["target_user_id"].(int)
 			action, _ := f.Evidence["action"].(string)
-			if target <= 0 || !identityAdminActions[action] {
+			if target <= 0 || !cfg.AdminActions[action].Identity {
 				continue
 			}
-			out = append(out, IdentitySignal{UserID: target, Kind: "admin_change", At: f.WindowStart, Summary: f.Summary})
+			out = append(out, IdentitySignal{UserID: target, Kind: IdentityAdminEdit, At: f.WindowStart, Summary: f.Summary})
 		}
 	}
 	return out
+}
+
+// configChangeFinding 监测规则被改：谁、从哪个 IP、改了哪些。
+func configChangeFinding(e AuditEvent, users map[int]User) Finding {
+	var changes []string
+	if list, ok := e.Params["changes"].([]any); ok {
+		for _, c := range list {
+			if text, ok := c.(string); ok && text != "" {
+				changes = append(changes, text)
+			}
+		}
+	}
+	summary := fmt.Sprintf("管理员 %s 修改了监测规则", nameOf(e, users))
+	if e.IP != "" {
+		summary += fmt.Sprintf("（IP %s）", e.IP)
+	}
+	if len(changes) > 0 {
+		const shown = 8
+		head := changes
+		if len(head) > shown {
+			head = head[:shown]
+		}
+		summary += "：" + strings.Join(head, "；")
+		if len(changes) > shown {
+			summary += fmt.Sprintf(" 等 %d 项", len(changes))
+		}
+	}
+	return Finding{
+		UserID:      e.UserID,
+		Username:    nameOf(e, users),
+		Rule:        RuleConfigChange,
+		Severity:    SeverityCritical,
+		WindowStart: e.CreatedAt,
+		WindowEnd:   e.CreatedAt,
+		Summary:     summary,
+		Evidence:    map[string]any{"ip": e.IP, "log_id": e.LogID, "changes": changes},
+		DedupeKey:   fmt.Sprintf("audit:%d:%s", e.LogID, RuleConfigChange),
+	}
 }
 
 // IPNetworkKey 把 IP 归到网段（IPv4 /24、IPv6 /48），同一宽带 / 运营商内换 IP 不算新 IP。

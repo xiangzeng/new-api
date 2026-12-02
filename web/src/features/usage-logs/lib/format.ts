@@ -457,6 +457,8 @@ const AUDIT_TEMPLATES: Record<string, string> = {
   'usage_anomaly.false_positive':
     'Marked usage alert #{{id}} for {{username}} as a false positive',
   'usage_anomaly.reopen': 'Reopened usage alert #{{id}} for {{username}}',
+  'usage_anomaly.config_update':
+    'Updated usage alert rules ({{count}} changes)',
   // Prefill groups
   'prefill_group.create': 'Created a prefill group',
   'prefill_group.update': 'Updated a prefill group',

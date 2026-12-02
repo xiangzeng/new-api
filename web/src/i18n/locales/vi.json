@@ -5713,6 +5713,7 @@
     "Today so far minus the highest usual {{dayType}} at this time": "Today so far minus the highest usual {{dayType}} at this time",
     "Within usual range": "Within usual range",
     "Distillation-like": "Distillation-like",
-    "{{count}} info alerts not counted": "{{count}} info alerts not counted"
+    "{{count}} info alerts not counted": "{{count}} info alerts not counted",
+    "Updated usage alert rules ({{count}} changes)": "Updated usage alert rules ({{count}} changes)"
   }
 }

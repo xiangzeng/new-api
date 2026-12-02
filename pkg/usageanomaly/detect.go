@@ -211,7 +211,9 @@ func Detect(now time.Time, cfg Config, users map[int]User, tokenCreated map[int]
 		if len(s.activeDays) < cfg.MinBaselineActiveDays {
 			if f, ok := detectColdStart(cfg, tf, user, s); ok {
 				shifts = append(shifts, f)
-				signals = append(signals, IdentitySignal{UserID: uid, Kind: "cold_start", At: now.Unix(), Summary: f.Summary})
+				if cfg.IdentityOn(IdentityColdStart) {
+					signals = append(signals, IdentitySignal{UserID: uid, Kind: IdentityColdStart, At: now.Unix(), Summary: f.Summary})
+				}
 				if cfg.usd(f.ObservedQuota) >= cfg.VolumeMinExcessUSD {
 					volume = append(volume, f)
 				}
@@ -225,7 +227,9 @@ func Detect(now time.Time, cfg Config, users map[int]User, tokenCreated map[int]
 			}
 			if f, ok := detectTokenShift(cfg, tf, user, s, tokenCreated); ok {
 				shifts = append(shifts, f)
-				signals = append(signals, IdentitySignal{UserID: uid, Kind: "new_token", At: now.Unix(), Summary: f.Summary})
+				if cfg.IdentityOn(IdentityNewToken) {
+					signals = append(signals, IdentitySignal{UserID: uid, Kind: IdentityNewToken, At: now.Unix(), Summary: f.Summary})
+				}
 			}
 		}
 		var distill []Finding
@@ -242,8 +246,9 @@ func Detect(now time.Time, cfg Config, users map[int]User, tokenCreated map[int]
 			findings = append(findings, takeoverFinding(tf, user, append(volume, distill...), signals))
 			continue
 		}
-		findings = append(findings, volume...)
-		findings = append(findings, distill...)
+		for _, f := range append(volume, distill...) {
+			findings = append(findings, pushIfConfigured(cfg, tf, f))
+		}
 		findings = append(findings, shifts...)
 	}
 
@@ -255,6 +260,20 @@ func Detect(now time.Time, cfg Config, users map[int]User, tokenCreated map[int]
 		return findings[i].UserID < findings[j].UserID
 	})
 	return findings
+}
+
+// pushIfConfigured 单独的用量异常默认只进看板（info）；配置里打开对应推送后升为 warn。
+// 冷启动大额消耗归在 volume 里但没有单独的推送开关，保持 info。
+func pushIfConfigured(cfg Config, tf timeFrame, f Finding) Finding {
+	push := (f.Rule == RuleDailySpike && cfg.PushDailySpike) ||
+		(f.Rule == RuleRPMSpike && cfg.PushRPMSpike) ||
+		(f.Rule == RuleDistillLike && cfg.PushDistillLike)
+	if !push {
+		return f
+	}
+	f.Severity = SeverityWarn
+	f.DedupeKey = dedupeKey(f.Rule, f.UserID, tf.dateKey, SeverityWarn)
+	return f
 }
 
 func dedupeKey(rule Rule, userID int, dateKey string, sev Severity) string {

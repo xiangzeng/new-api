@@ -19,16 +19,19 @@ import (
 // 用量异常监测（防盗刷）。只在主节点运行，周期性读 quota_data 与审计日志，
 // 用 pkg/usageanomaly 检测，结果按去重键写入 usage_anomaly_events，再按级别推送 Telegram。
 //
-// 开关、推送配置只读环境变量，不进后台系统设置：管理员账号被盗时，攻击者不能在后台把监测关掉。
+// 总开关和 Telegram 机器人只读环境变量，不进后台：管理员账号被盗时，攻击者不能在后台把监测关掉或换掉推送去向。
+// 阈值、各规则的处理方式、@ 谁等可以由 root 在后台在线改（存为系统设置 UsageAnomalyConfig，只含改过的项），
+// 每次修改都会写审计日志，并由主节点固定以 critical 推送「监测规则被修改」，这条推送不受任何配置影响。
 //
 //	USAGE_ANOMALY_ENABLED                 默认 true
 //	USAGE_ANOMALY_INTERVAL_MINUTES        默认 10
 //	USAGE_ANOMALY_TG_BOT_TOKEN / USAGE_ANOMALY_TG_CHAT_ID   不配则只落库不推送
+//
+// 下面这些是后台配置的默认值（后台没改过时生效）：
+//
 //	USAGE_ANOMALY_TG_MENTION              critical 消息末尾 @ 谁，逗号分隔
 //	USAGE_ANOMALY_NOTIFY_MIN_SEVERITY     info / warn / critical，默认 warn
 //	USAGE_ANOMALY_COOLDOWN_HOURS          同一用户用量类 warn 的推送冷却，默认 6
-//
-// 检测阈值（不配用 usageanomaly.DefaultConfig 的默认值）：
 //
 //	USAGE_ANOMALY_VOLUME_MIN_EXCESS_USD   比自己平时同一时刻最高多花多少算用量异常，默认 3000
 //	USAGE_ANOMALY_DEVIATION_NOTICE_USD    看板偏离标黄的门槛，默认 1000
@@ -39,6 +42,13 @@ import (
 
 // usageAnomalyTelegramAPI Telegram Bot API 地址，测试里换成本地假服务。
 var usageAnomalyTelegramAPI = "https://api.telegram.org"
+
+// UsageAnomalyConfigOptionKey 后台在线配置存在系统设置里的键。只能经 /api/usage_anomaly/config 修改。
+const UsageAnomalyConfigOptionKey = "UsageAnomalyConfig"
+
+// usageAnomalyAuditPushMaxAgeS 审计类发现只推送这么久以内发生的。
+// 往回扫的窗口变长（升级、在后台调长「换人迹象往前看」）时会扫到以前没扫过的旧记录，这些只补记进看板，不再推送。
+const usageAnomalyAuditPushMaxAgeS = 2 * 3600
 
 var usageAnomalyUsageRules = []string{
 	string(usageanomaly.RuleDailySpike),
@@ -52,17 +62,18 @@ var usageAnomalyUsageRules = []string{
 }
 
 var usageAnomalyRuleLabels = map[usageanomaly.Rule]string{
-	usageanomaly.RuleTakeover:    "疑似盗用（用量异常 + 换人迹象）",
-	usageanomaly.RuleRPMSpike:    "RPM 暴涨",
-	usageanomaly.RuleDistillLike: "请求像蒸馏",
-	usageanomaly.RuleDailySpike:  "当日多花",
-	usageanomaly.RuleWindowSpike: "短时用量突增",
-	usageanomaly.RuleModelShift:  "模型结构突变",
-	usageanomaly.RuleTokenShift:  "新 Key 成为主力",
-	usageanomaly.RuleColdStart:   "新号 / 沉睡号大额消耗",
-	usageanomaly.RuleAdminOp:     "管理端高危操作",
-	usageanomaly.RuleNewIPLogin:  "新 IP 登录",
-	usageanomaly.RuleKeyView:     "新 IP 登录后查看 Key",
+	usageanomaly.RuleTakeover:     "疑似盗用（用量异常 + 换人迹象）",
+	usageanomaly.RuleRPMSpike:     "RPM 暴涨",
+	usageanomaly.RuleDistillLike:  "请求像蒸馏",
+	usageanomaly.RuleDailySpike:   "当日多花",
+	usageanomaly.RuleWindowSpike:  "短时用量突增",
+	usageanomaly.RuleModelShift:   "模型结构突变",
+	usageanomaly.RuleTokenShift:   "新 Key 成为主力",
+	usageanomaly.RuleColdStart:    "新号 / 沉睡号大额消耗",
+	usageanomaly.RuleAdminOp:      "管理端高危操作",
+	usageanomaly.RuleNewIPLogin:   "新 IP 登录",
+	usageanomaly.RuleKeyView:      "新 IP 登录后查看 Key",
+	usageanomaly.RuleConfigChange: "监测规则被修改",
 }
 
 // UsageAnomalyRuleLabel 规则的中文名，看板也用。
@@ -73,8 +84,8 @@ func UsageAnomalyRuleLabel(rule string) string {
 	return rule
 }
 
-// usageAnomalyConfig 默认阈值叠加环境变量；检测和看板用同一份，看板的「偏离」才和推送口径一致。
-func usageAnomalyConfig() usageanomaly.Config {
+// usageAnomalyBaseConfig 后台没改过时的配置：代码默认值叠加环境变量。
+func usageAnomalyBaseConfig() usageanomaly.Config {
 	cfg := usageanomaly.DefaultConfig()
 	envFloat := func(name string, target *float64) {
 		raw := strings.TrimSpace(os.Getenv(name))
@@ -96,12 +107,99 @@ func usageAnomalyConfig() usageanomaly.Config {
 	if hours := common.GetEnvOrDefault("USAGE_ANOMALY_IDENTITY_WINDOW_HOURS", 0); hours > 0 {
 		cfg.IdentityWindowS = int64(hours) * 3600
 	}
+	var mentions []string
+	for _, m := range strings.Split(os.Getenv("USAGE_ANOMALY_TG_MENTION"), ",") {
+		if m = strings.TrimSpace(m); m != "" {
+			mentions = append(mentions, m)
+		}
+	}
+	cfg.NotifyMention = strings.Join(mentions, " ")
+	if minSev := usageanomaly.Severity(strings.ToLower(os.Getenv("USAGE_ANOMALY_NOTIFY_MIN_SEVERITY"))); usageanomaly.SeverityRank(minSev) > 0 {
+		cfg.NotifyMinSeverity = minSev
+	}
+	cfg.NotifyCooldownS = int64(max(common.GetEnvOrDefault("USAGE_ANOMALY_COOLDOWN_HOURS", 6), 0)) * 3600
 	return cfg
+}
+
+// usageAnomalyStoredConfig 后台在线配置的存储格式。
+type usageAnomalyStoredConfig struct {
+	Values    map[string]any `json:"values"`
+	UpdatedAt int64          `json:"updated_at"`
+	UpdatedBy string         `json:"updated_by"`
+}
+
+func loadUsageAnomalyStoredConfig() (usageAnomalyStoredConfig, string, error) {
+	common.OptionMapRWMutex.RLock()
+	raw := common.OptionMap[UsageAnomalyConfigOptionKey]
+	common.OptionMapRWMutex.RUnlock()
+	var stored usageAnomalyStoredConfig
+	if strings.TrimSpace(raw) == "" {
+		return stored, raw, nil
+	}
+	if err := common.UnmarshalJsonStr(raw, &stored); err != nil {
+		return usageAnomalyStoredConfig{}, raw, fmt.Errorf("parse %s: %w", UsageAnomalyConfigOptionKey, err)
+	}
+	return stored, raw, nil
+}
+
+// usageAnomalyConfig 生效的配置：默认值叠加后台在线配置。检测和看板用同一份，看板的「偏离」才和推送口径一致。
+// 后台配置读不了或有不认识的项时跳过那部分，其余照常生效，错误一并返回。
+func usageAnomalyConfig() (usageanomaly.Config, string, []error) {
+	base := usageAnomalyBaseConfig()
+	stored, raw, err := loadUsageAnomalyStoredConfig()
+	if err != nil {
+		return base, raw, []error{err}
+	}
+	cfg, errs := usageanomaly.ApplySettings(base, stored.Values)
+	return cfg, raw, errs
+}
+
+// UsageAnomalyConfigView 后台配置页的数据。
+type UsageAnomalyConfigView struct {
+	Fields    []usageanomaly.SettingState `json:"fields"`
+	UpdatedAt int64                       `json:"updated_at"`
+	UpdatedBy string                      `json:"updated_by"`
+}
+
+// GetUsageAnomalyConfigView 每个配置项的默认值、生效值。
+func GetUsageAnomalyConfigView() UsageAnomalyConfigView {
+	base := usageAnomalyBaseConfig()
+	cfg, _, _ := usageAnomalyConfig()
+	stored, _, _ := loadUsageAnomalyStoredConfig()
+	return UsageAnomalyConfigView{
+		Fields:    usageanomaly.SettingStates(base, cfg),
+		UpdatedAt: stored.UpdatedAt,
+		UpdatedBy: stored.UpdatedBy,
+	}
+}
+
+// UpdateUsageAnomalyConfig 用 values 整体替换后台配置（没列出的项回到默认值），返回实际改了哪些。
+// 有一项不合法就整体拒绝、原配置不动；没有实际变化时不写库。
+func UpdateUsageAnomalyConfig(values map[string]any, operator string, now time.Time) ([]string, error) {
+	base := usageAnomalyBaseConfig()
+	current, _, _ := usageAnomalyConfig()
+	normalized, next, err := usageanomaly.ValidateSettings(base, values)
+	if err != nil {
+		return nil, err
+	}
+	changes := usageanomaly.DescribeSettingChanges(current, next)
+	if len(changes) == 0 {
+		return nil, nil
+	}
+	data, err := common.Marshal(usageAnomalyStoredConfig{Values: normalized, UpdatedAt: now.Unix(), UpdatedBy: operator})
+	if err != nil {
+		return nil, err
+	}
+	if err := model.UpdateOption(UsageAnomalyConfigOptionKey, string(data)); err != nil {
+		return nil, err
+	}
+	return changes, nil
 }
 
 type usageAnomalyMonitor struct {
 	cfg              usageanomaly.Config
-	baselineDate     string
+	configRaw        string
+	baselineKey      string
 	baselineRows     []usageanomaly.Usage
 	baselineActivity []usageanomaly.Activity
 	knownIPs         map[int]map[string]bool
@@ -119,7 +217,7 @@ func StartUsageAnomalyMonitor() {
 		return
 	}
 	interval := time.Duration(max(common.GetEnvOrDefault("USAGE_ANOMALY_INTERVAL_MINUTES", 10), 1)) * time.Minute
-	m := &usageAnomalyMonitor{cfg: usageAnomalyConfig()}
+	m := &usageAnomalyMonitor{}
 	go func() {
 		// 等各节点把启动前的用量缓存落库后再跑第一轮
 		time.Sleep(3 * time.Minute)
@@ -142,13 +240,21 @@ func (m *usageAnomalyMonitor) runSafely(now time.Time) {
 }
 
 func (m *usageAnomalyMonitor) run(now time.Time) error {
-	cfg := m.cfg
+	// 每轮重读配置：后台改了下一轮就生效。配置有问题只在它变化时记一次日志。
+	cfg, raw, errs := usageAnomalyConfig()
+	if raw != m.configRaw {
+		for _, err := range errs {
+			common.SysError("usage anomaly config: " + err.Error())
+		}
+		m.configRaw = raw
+	}
+	m.cfg = cfg
 	local := now.In(cfg.Location)
 	todayStart := time.Date(local.Year(), local.Month(), local.Day(), 0, 0, 0, 0, cfg.Location).Unix()
-	dateKey := local.Format("20060102")
+	baselineKey := fmt.Sprintf("%s/%d/%d", local.Format("20060102"), cfg.BaselineDays, cfg.ActivityBaselineDays)
 
-	// 基线（今天以前）每天只读一次，今天的数据每轮重读
-	if m.baselineDate != dateKey {
+	// 基线（今天以前）每天只读一次（后台改了基线天数也重读），今天的数据每轮重读
+	if m.baselineKey != baselineKey {
 		rows, err := model.LoadUsageForAnomaly(todayStart-int64(cfg.BaselineDays)*86400, todayStart)
 		if err != nil {
 			return fmt.Errorf("load baseline usage: %w", err)
@@ -157,7 +263,7 @@ func (m *usageAnomalyMonitor) run(now time.Time) error {
 		if err != nil {
 			return fmt.Errorf("load baseline activity: %w", err)
 		}
-		m.baselineRows, m.baselineActivity, m.baselineDate = rows, activity, dateKey
+		m.baselineRows, m.baselineActivity, m.baselineKey = rows, activity, baselineKey
 	}
 	todayRows, err := model.LoadUsageForAnomaly(todayStart, now.Unix()+3600)
 	if err != nil {
@@ -214,7 +320,7 @@ func (m *usageAnomalyMonitor) run(now time.Time) error {
 	}
 
 	auditFindings := usageanomaly.DetectAudit(cfg, events, m.knownIPs, users)
-	identity := usageanomaly.IdentitySignalsFromAudit(auditFindings)
+	identity := usageanomaly.IdentitySignalsFromAudit(cfg, auditFindings)
 	findings := usageanomaly.Detect(now, cfg, users, tokenCreated, rows, activity, identity)
 	findings = append(findings, auditFindings...)
 	if len(findings) == 0 {
@@ -231,8 +337,9 @@ func (m *usageAnomalyMonitor) persistAndNotify(now time.Time, findings []usagean
 	// 首次上线时表是空的，这一轮的发现只落库不推送，避免把当天已发生的事一股脑推出去
 	bootstrap := existing == 0
 
-	notifier := newUsageAnomalyNotifier()
-	cooldown := int64(max(common.GetEnvOrDefault("USAGE_ANOMALY_COOLDOWN_HOURS", 6), 0)) * 3600
+	cfg := m.cfg
+	notifier := newUsageAnomalyNotifier(cfg)
+	cooldown := cfg.NotifyCooldownS
 	var outgoing []*model.UsageAnomalyEvent
 	var outgoingFindings []usageanomaly.Finding
 	sentThisRun := map[int]bool{}
@@ -268,7 +375,13 @@ func (m *usageAnomalyMonitor) persistAndNotify(now time.Time, findings []usagean
 		switch {
 		case bootstrap:
 			status = model.UsageAnomalyNotifySuppressed
-		case !notifier.enabled() || usageanomaly.SeverityRank(f.Severity) < usageanomaly.SeverityRank(notifier.minSeverity):
+		case !isUsageRule(f.Rule) && f.WindowEnd < now.Unix()-usageAnomalyAuditPushMaxAgeS:
+			status = model.UsageAnomalyNotifySuppressed
+		case !notifier.enabled():
+			status = model.UsageAnomalyNotifySkipped
+		case f.Rule == usageanomaly.RuleConfigChange:
+			// 改监测规则必推，不看最低推送级别
+		case usageanomaly.SeverityRank(f.Severity) < usageanomaly.SeverityRank(notifier.minSeverity):
 			status = model.UsageAnomalyNotifySkipped
 		case f.Severity == usageanomaly.SeverityWarn && isUsageRule(f.Rule) && cooldown > 0 && !sentThisRun[f.UserID]:
 			last, err := model.LastUsageAnomalyNotifiedAt(f.UserID, usageAnomalyUsageRules)
@@ -291,7 +404,7 @@ func (m *usageAnomalyMonitor) persistAndNotify(now time.Time, findings []usagean
 	}
 
 	status := model.UsageAnomalyNotifySent
-	if err := notifier.send(formatUsageAnomalyMessages(m.cfg, outgoingFindings, notifier.mention)); err != nil {
+	if err := notifier.send(formatUsageAnomalyMessages(cfg, outgoingFindings, notifier.mention)); err != nil {
 		common.SysError("usage anomaly: telegram: " + err.Error())
 		status = model.UsageAnomalyNotifyFailed
 	}
@@ -400,21 +513,15 @@ type usageAnomalyNotifier struct {
 	client      *http.Client
 }
 
-func newUsageAnomalyNotifier() *usageAnomalyNotifier {
-	var mentions []string
-	for _, m := range strings.Split(os.Getenv("USAGE_ANOMALY_TG_MENTION"), ",") {
-		if m = strings.TrimSpace(m); m != "" {
-			mentions = append(mentions, m)
-		}
-	}
-	minSev := usageanomaly.Severity(strings.ToLower(common.GetEnvOrDefaultString("USAGE_ANOMALY_NOTIFY_MIN_SEVERITY", "warn")))
+func newUsageAnomalyNotifier(cfg usageanomaly.Config) *usageAnomalyNotifier {
+	minSev := cfg.NotifyMinSeverity
 	if usageanomaly.SeverityRank(minSev) == 0 {
 		minSev = usageanomaly.SeverityWarn
 	}
 	return &usageAnomalyNotifier{
 		token:       strings.TrimSpace(os.Getenv("USAGE_ANOMALY_TG_BOT_TOKEN")),
 		chatID:      strings.TrimSpace(os.Getenv("USAGE_ANOMALY_TG_CHAT_ID")),
-		mention:     strings.Join(mentions, " "),
+		mention:     cfg.NotifyMention,
 		minSeverity: minSev,
 		client:      &http.Client{Timeout: 15 * time.Second, Transport: &http.Transport{Proxy: http.ProxyFromEnvironment}},
 	}

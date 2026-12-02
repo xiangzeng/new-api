@@ -93,3 +93,72 @@ func TestHandleUsageAnomalyEventRejectsUnknownStatus(t *testing.T) {
 	require.NoError(t, db.Model(&model.Log{}).Where("type = ?", model.LogTypeManage).Count(&auditCount).Error)
 	assert.Zero(t, auditCount)
 }
+
+func performUsageAnomalyConfigUpdate(t *testing.T, body string) map[string]any {
+	t.Helper()
+	gin.SetMode(gin.TestMode)
+	recorder := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(recorder)
+	c.Request = httptest.NewRequest(http.MethodPut, "/api/usage_anomaly/config", strings.NewReader(body))
+	c.Request.Header.Set("Content-Type", "application/json")
+	c.Set("id", 1)
+	c.Set("role", common.RoleRootUser)
+	c.Set("username", "root")
+	UpdateUsageAnomalyConfig(c)
+	require.Equal(t, http.StatusOK, recorder.Code)
+	var payload map[string]any
+	require.NoError(t, common.Unmarshal(recorder.Body.Bytes(), &payload))
+	return payload
+}
+
+// 改监测规则：不合法整体拒绝且不留痕；合法的存进系统设置并写审计日志（主节点据此推送）；
+// 通用设置接口不能绕过这条路径直接改。
+func TestUpdateUsageAnomalyConfigValidatesAndAudits(t *testing.T) {
+	db := setupUsageAnomalyControllerDB(t)
+	require.NoError(t, db.AutoMigrate(&model.Option{}))
+	common.OptionMapRWMutex.Lock()
+	previousOptions := common.OptionMap
+	common.OptionMap = map[string]string{}
+	common.OptionMapRWMutex.Unlock()
+	t.Cleanup(func() {
+		common.OptionMapRWMutex.Lock()
+		common.OptionMap = previousOptions
+		common.OptionMapRWMutex.Unlock()
+	})
+
+	rejected := performUsageAnomalyConfigUpdate(t, `{"values":{"volume_min_excess_usd":5000,"rpm_spike_ratio":0}}`)
+	assert.Equal(t, false, rejected["success"])
+	assert.Contains(t, rejected["message"], "rpm_spike_ratio")
+	var options, audits int64
+	require.NoError(t, db.Model(&model.Option{}).Count(&options).Error)
+	require.NoError(t, db.Model(&model.Log{}).Where("type = ?", model.LogTypeManage).Count(&audits).Error)
+	assert.Zero(t, options)
+	assert.Zero(t, audits)
+
+	accepted := performUsageAnomalyConfigUpdate(t, `{"values":{"volume_min_excess_usd":5000,"admin_op.redemption.create":"push"}}`)
+	require.Equal(t, true, accepted["success"], accepted["message"])
+	data := accepted["data"].(map[string]any)
+	assert.Equal(t, []any{"用量异常门槛（比平时同一时刻最高多花） $3000 → $5000", "管理操作「生成兑换码」 只进看板 → 推送"}, data["changes"])
+	assert.Equal(t, "root", data["updated_by"])
+
+	var stored model.Option
+	require.NoError(t, db.Where(&model.Option{Key: "UsageAnomalyConfig"}).First(&stored).Error)
+	assert.Contains(t, stored.Value, `"volume_min_excess_usd":5000`)
+	var audit model.Log
+	require.NoError(t, db.Where("type = ?", model.LogTypeManage).First(&audit).Error)
+	assert.Contains(t, audit.Other, `"action":"usage_anomaly.config_update"`)
+	assert.Contains(t, audit.Other, "生成兑换码")
+
+	// 同样的值再存一次：没有变化，不再写审计
+	performUsageAnomalyConfigUpdate(t, `{"values":{"volume_min_excess_usd":5000,"admin_op.redemption.create":"push"}}`)
+	require.NoError(t, db.Model(&model.Log{}).Where("type = ?", model.LogTypeManage).Count(&audits).Error)
+	assert.Equal(t, int64(1), audits)
+
+	recorder := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(recorder)
+	c.Request = httptest.NewRequest(http.MethodPut, "/api/option/", strings.NewReader(`{"key":"UsageAnomalyConfig","value":"{}"}`))
+	UpdateOption(c)
+	assert.Contains(t, recorder.Body.String(), `"success":false`)
+	require.NoError(t, db.Where(&model.Option{Key: "UsageAnomalyConfig"}).First(&stored).Error)
+	assert.Contains(t, stored.Value, `"volume_min_excess_usd":5000`)
+}

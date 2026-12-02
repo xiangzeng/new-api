@@ -15,8 +15,6 @@ import (
 const usageAnomalyOverviewTTL = 60 // 秒
 
 var (
-	usageAnomalyDashboardCfg = usageAnomalyConfig()
-
 	usageAnomalyOverviewMu       sync.Mutex
 	usageAnomalyOverviewCachedAt int64
 	usageAnomalyOverviewCached   usageanomaly.Overview
@@ -30,8 +28,9 @@ var ErrUsageAnomalyUserNotFound = errors.New("user not found")
 
 // UsageAnomalyTodayStart 北京时间今天 0 点（与检测引擎同一时区）。
 func UsageAnomalyTodayStart(now time.Time) int64 {
-	local := now.In(usageAnomalyDashboardCfg.Location)
-	return time.Date(local.Year(), local.Month(), local.Day(), 0, 0, 0, 0, usageAnomalyDashboardCfg.Location).Unix()
+	loc := usageanomaly.DefaultConfig().Location
+	local := now.In(loc)
+	return time.Date(local.Year(), local.Month(), local.Day(), 0, 0, 0, 0, loc).Unix()
 }
 
 // UsageAnomalyOverview 用户用量总览。include 里的用户即使近 7 天没消耗也列出（有待处理预警的用户）。
@@ -42,14 +41,14 @@ func UsageAnomalyOverview(now time.Time, include map[int]bool) (usageanomaly.Ove
 		return usageAnomalyOverviewCached, nil
 	}
 
-	cfg := usageAnomalyDashboardCfg
+	cfg, _, _ := usageAnomalyConfig()
 	todayStart := UsageAnomalyTodayStart(now)
 	start := todayStart - int64(cfg.BaselineDays)*86400
 	rows, err := model.LoadUsageOverviewForAnomaly(start, now.Unix()+3600)
 	if err != nil {
 		return usageanomaly.Overview{}, fmt.Errorf("load usage: %w", err)
 	}
-	dateKey := now.In(cfg.Location).Format("20060102")
+	dateKey := fmt.Sprintf("%s/%d", now.In(cfg.Location).Format("20060102"), cfg.ActivityBaselineDays)
 	if usageAnomalyActivityBaseDate != dateKey {
 		base, err := model.LoadActivityForAnomaly(todayStart-int64(cfg.ActivityBaselineDays)*86400, todayStart, 0)
 		if err != nil {
@@ -89,7 +88,7 @@ type UsageAnomalyUserProfile struct {
 
 // GetUsageAnomalyUserProfile 读单个用户近 BaselineDays 天的用量生成画像。
 func GetUsageAnomalyUserProfile(now time.Time, userId int) (UsageAnomalyUserProfile, error) {
-	cfg := usageAnomalyDashboardCfg
+	cfg, _, _ := usageAnomalyConfig()
 	users, err := model.LoadUsersForAnomaly([]int{userId})
 	if err != nil {
 		return UsageAnomalyUserProfile{}, fmt.Errorf("load user: %w", err)

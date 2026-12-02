@@ -5713,6 +5713,7 @@
     "Today so far minus the highest usual {{dayType}} at this time": "今天截至此刻 − 平時{{dayType}}同一時刻的最高值",
     "Within usual range": "在平時範圍內",
     "Distillation-like": "像蒸餾",
-    "{{count}} info alerts not counted": "另有 {{count}} 條提示未計入"
+    "{{count}} info alerts not counted": "另有 {{count}} 條提示未計入",
+    "Updated usage alert rules ({{count}} changes)": "修改了用量監測規則（{{count}} 項）"
   }
 }

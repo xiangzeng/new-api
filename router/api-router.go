@@ -380,6 +380,8 @@ func SetApiRouter(router *gin.Engine) {
 			usageAnomalyRoute.GET("/users/:id", controller.GetUsageAnomalyUserProfile)
 			usageAnomalyRoute.GET("/events", controller.GetUsageAnomalyEvents)
 			usageAnomalyRoute.PUT("/events/:id", controller.HandleUsageAnomalyEvent)
+			usageAnomalyRoute.GET("/config", controller.GetUsageAnomalyConfig)
+			usageAnomalyRoute.PUT("/config", middleware.RootAuth(), controller.UpdateUsageAnomalyConfig)
 		}
 
 		invitationRoute := apiRouter.Group("/invitation")

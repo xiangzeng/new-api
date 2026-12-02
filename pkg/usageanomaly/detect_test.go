@@ -192,6 +192,9 @@ func TestDetectAuditChain(t *testing.T) {
 		{LogID: 5, Type: AuditTypeManage, UserID: 29, Action: ActionTokenKeyView, IP: "9.9.9.9", CreatedAt: t0 + 1900, Params: map[string]any{"name": "main", "id": 5}},
 		{LogID: 6, Type: AuditTypeLogin, UserID: 1, IP: "8.8.8.8", CreatedAt: t0 + 2000},
 		{LogID: 7, Type: AuditTypeLogin, UserID: 30, IP: "7.7.7.7", CreatedAt: t0 + 2100}, // 普通客户换 IP
+		// 预付制：给客户发兑换码、加额度是日常业务，默认只进看板、不算换人迹象
+		{LogID: 8, Type: AuditTypeManage, UserID: 31, Action: "redemption.create", CreatedAt: t0 + 2200, Params: map[string]any{"quota": "$100000"}},
+		{LogID: 9, Type: AuditTypeManage, UserID: 31, Action: "user.quota_add", TargetUserID: 29, CreatedAt: t0 + 2300},
 	}
 	findings := DetectAudit(cfg, events, known, users)
 
@@ -199,7 +202,9 @@ func TestDetectAuditChain(t *testing.T) {
 	for _, f := range findings {
 		byKey[f.DedupeKey] = f
 	}
-	require.Len(t, byKey, 6)
+	require.Len(t, byKey, 8)
+	assert.Equal(t, SeverityInfo, byKey["audit:8:admin_op"].Severity)
+	assert.Equal(t, SeverityInfo, byKey["audit:9:admin_op"].Severity)
 	assert.Equal(t, SeverityInfo, byKey["audit:7:new_ip_login"].Severity)
 	assert.Equal(t, SeverityInfo, byKey["audit:1:admin_op"].Severity)
 	assert.Equal(t, SeverityWarn, byKey["audit:2:admin_op"].Severity)
@@ -212,7 +217,7 @@ func TestDetectAuditChain(t *testing.T) {
 	// 换人迹象：root 给客户加额度（日常充值）、普通客户单纯换 IP 登录不算；
 	// 其他管理员改资料、改资料后的新 IP 登录、登录后看 Key、管理员新 IP 登录都算
 	kinds := map[int][]string{}
-	for _, sig := range IdentitySignalsFromAudit(findings) {
+	for _, sig := range IdentitySignalsFromAudit(cfg, findings) {
 		kinds[sig.UserID] = append(kinds[sig.UserID], sig.Kind)
 	}
 	assert.Equal(t, map[int][]string{
@@ -257,4 +262,70 @@ func TestSummarizeActivityRPMSpikeAndDistill(t *testing.T) {
 	assert.Equal(t, 6.0, steady.PeakRPM)
 	assert.False(t, steady.RPMSpike)
 	assert.False(t, steady.DistillLike)
+}
+
+// 管理操作的处理方式、管理员新 IP 登录的级别都按配置走；改监测规则固定 critical，不受配置影响。
+func TestDetectAuditHonorsSettings(t *testing.T) {
+	cfg, errs := ApplySettings(DefaultConfig(), map[string]any{
+		"admin_op.redemption.create":            "push",
+		"admin_op.user.quota_add":               "off",
+		"admin_op_identity.user.quota_override": true,
+		"admin_new_ip_login":                    "dashboard",
+	})
+	require.Empty(t, errs)
+	users := map[int]User{31: {ID: 31, Username: "ops", Role: RoleAdmin}, 29: {ID: 29, Username: "customer", Role: 1}}
+	t0 := int64(1_790_000_000)
+	events := []AuditEvent{
+		{LogID: 1, Type: AuditTypeManage, UserID: 31, Action: "redemption.create", CreatedAt: t0},
+		{LogID: 2, Type: AuditTypeManage, UserID: 31, Action: "user.quota_add", TargetUserID: 29, CreatedAt: t0 + 60},
+		{LogID: 3, Type: AuditTypeManage, UserID: 31, Action: "user.quota_override", TargetUserID: 29, CreatedAt: t0 + 120},
+		{LogID: 4, Type: AuditTypeLogin, UserID: 31, IP: "8.8.8.8", CreatedAt: t0 + 180},
+		{LogID: 5, Type: AuditTypeManage, UserID: 31, Username: "ops", Action: ActionConfigUpdate, IP: "8.8.8.8", CreatedAt: t0 + 240,
+			Params: map[string]any{"count": 2, "changes": []any{"管理操作「生成兑换码」 只进看板 → 推送", "最低推送级别 warn → critical"}}},
+	}
+	findings := DetectAudit(cfg, events, map[int]map[string]bool{31: {"1.1.1.1": true}}, users)
+	byKey := map[string]Finding{}
+	for _, f := range findings {
+		byKey[f.DedupeKey] = f
+	}
+	require.Len(t, byKey, 4)
+	assert.Equal(t, SeverityWarn, byKey["audit:1:admin_op"].Severity)
+	assert.NotContains(t, byKey, "audit:2:admin_op", "设为不记录的操作不出现")
+	assert.Equal(t, SeverityInfo, byKey["audit:3:admin_op"].Severity)
+	assert.Equal(t, SeverityInfo, byKey["audit:4:new_ip_login"].Severity)
+
+	change := byKey["audit:5:config_change"]
+	assert.Equal(t, SeverityCritical, change.Severity)
+	assert.Equal(t, "管理员 ops 修改了监测规则（IP 8.8.8.8）：管理操作「生成兑换码」 只进看板 → 推送；最低推送级别 warn → critical", change.Summary)
+
+	// 只进看板的「改写额度」打开了换人迹象，照样算；只进看板的管理员新 IP 登录也仍算
+	kinds := map[int][]string{}
+	for _, sig := range IdentitySignalsFromAudit(cfg, findings) {
+		kinds[sig.UserID] = append(kinds[sig.UserID], sig.Kind)
+	}
+	assert.Equal(t, map[int][]string{29: {IdentityAdminEdit}, 31: {IdentityNewIPLogin}}, kinds)
+
+	off, errs := ApplySettings(cfg, map[string]any{"identity.admin_change": false, "identity.new_ip_login": false})
+	require.Empty(t, errs)
+	assert.Empty(t, IdentitySignalsFromAudit(off, findings))
+}
+
+// 单独的用量异常打开推送后升 warn；关掉某种换人迹象后，它不再把用量异常升成疑似盗用。
+func TestDetectVolumeHonorsSettings(t *testing.T) {
+	now := time.Date(2026, 11, 10, 2, 30, 0, 0, DefaultConfig().Location)
+	spike := ActivitySummary{BaselineReady: true, PeakRPM: 300, BaselineRPM: 20, RPMSpike: true, PeakAt: now.Unix() - 3600}
+
+	pushRPM, errs := ApplySettings(DefaultConfig(), map[string]any{"push_rpm_spike": true})
+	require.Empty(t, errs)
+	steady := steadyHistory(t, pushRPM, 1, "claude-opus-4-6", 11, 5, now)
+	findings := Detect(now, pushRPM, nil, nil, steady, map[int]ActivitySummary{1: spike}, nil)
+	assert.Equal(t, map[Rule]Severity{RuleRPMSpike: SeverityWarn}, rulesOf(findings, 1))
+
+	noNewToken, errs := ApplySettings(DefaultConfig(), map[string]any{"identity.new_token": false})
+	require.Empty(t, errs)
+	rows := append(steady, Usage{UserID: 1, Model: "claude-opus-4-6", TokenID: 99, Hour: time.Date(2026, 11, 10, 1, 0, 0, 0, noNewToken.Location).Unix(), Quota: 80 * usd})
+	findings = Detect(now, noNewToken, nil, map[int]int64{99: now.Unix() - 7200}, rows, map[int]ActivitySummary{1: spike}, nil)
+	rules := rulesOf(findings, 1)
+	assert.NotContains(t, rules, RuleTakeover)
+	assert.Equal(t, SeverityInfo, rules[RuleRPMSpike])
 }
