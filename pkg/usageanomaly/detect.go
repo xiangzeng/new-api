@@ -8,21 +8,21 @@ import (
 	"time"
 )
 
-// 用量类规则（每个用户只和自己的历史比）：
+// 用量类规则（每个用户只和自己的历史比）。
 //
-//   - daily_spike  今天截至此刻的累计，对比基线期同类日（工作日 / 周末）的全天总额：
-//     要同时高于「中位数 + K × 稳健标准差」「中位数 × 倍数」「基线最大值 × 倍数」，且超出金额够大。
-//     也就是今天还没过完就已经花得比平时任何一整天都多。短时爆发交给 window_spike。
-//   - window_spike 近 RecentHours 小时的消耗，对比基线期每天同时段（前后各错开 2 小时）的窗口：
-//     高于其中最大值 × 倍数，且超出中位数的金额够大。半夜突然开刷会落在这里。
-//   - model_shift  近期窗口里花在「基线占比 < RareModelShare 的模型系列」上的比例。被盗后改调别的模型会落在这里。
-//     按系列比（claude-opus-4-6 / claude-opus-5-5 都算 claude-opus），版本升级不算突变；
-//     主导系列在全站基线里占比 < GlobalNewModelShare（新上线的系列）时降为 info。
-//   - token_shift  近期窗口里花在「基线期没花过钱的令牌」上的比例。新建 / 沉睡的 Key 突然成为主力会落在这里。
-//   - cold_start   基线期有消耗的天数不足（新号 / 沉睡号），今天消耗超过绝对阈值。
+// 用量异常（说明「这个号今天用得不寻常」）：
+//   - daily_spike  今天截至此刻，比自己平时同类日（工作日 / 周末）同一时刻的最高值多出 VolumeMinExcessUSD。
+//   - rpm_spike    今天连续 30 分钟的平均 RPM 超过平时 p99 的 RPMSpikeRatio 倍，且绝对值够大。
+//   - distill_like 某 30 分钟里非流式占比、平均输入长度与平时明显不同（批量跑数据的特征），只作参考，不算用量异常。
 //
-// 所有金额阈值都同时有绝对下限，避免小用户的正常波动触发。
-// 同一个用户同时有「结构变化」（model_shift / token_shift）和「用量突增」时，结构变化升为 critical。
+// 换人迹象（说明「可能不是本人在用」）：
+//   - token_shift  今天的消耗有相当比例来自基线期没用过的令牌。
+//   - cold_start   新号 / 沉睡号开始大额消耗。
+//   - 审计侧传入的信号：账号从没见过的 IP 登录、管理员改过账号或给它加额度、新 IP 登录后查看 Key。
+//
+// 两类单独出现都只记 info（看板可见、不推送）：中转站客户的用量起落和下游蒸馏是正常业务，
+// 单看用量必然天天误报。同一用户在 IdentityWindowS 内两类都有，才合成一条 takeover（critical）推送。
+// model_shift（近几小时改用平时不用的模型）只记 info 作参考。
 
 // ModelFamily 把模型名归到系列：去掉版本号、日期和 thinking / latest / preview 之类的后缀，
 // claude-opus-4-6、claude-opus-5.5-thinking 都归为 claude-opus，gpt-5-6-sol 归为 gpt-sol。
@@ -172,68 +172,79 @@ func collectStats(tf timeFrame, rows []Usage) (map[int]*userStats, map[string]in
 }
 
 // Detect 对给定时刻跑一遍用量类规则。rows 至少要覆盖 [今天 0 点 - BaselineDays 天, now]。
+// activity 是 SummarizeActivity 的结果（可为空）；identity 是审计侧的换人迹象（会按 IdentityWindowS 过滤）。
 // tokenCreated 是令牌创建时间（可为空），只用于证据展示。
-func Detect(now time.Time, cfg Config, users map[int]User, tokenCreated map[int]int64, rows []Usage) []Finding {
+func Detect(now time.Time, cfg Config, users map[int]User, tokenCreated map[int]int64, rows []Usage,
+	activity map[int]ActivitySummary, identity []IdentitySignal) []Finding {
 	tf := newTimeFrame(now, cfg)
-	stats, globalModelBase := collectStats(tf, rows)
+	stats, _ := collectStats(tf, rows)
 
-	var findings []Finding
-	globalBaseTotal := sumMap(globalModelBase)
-	userIDs := make([]int, 0, len(stats))
+	identityByUser := map[int][]IdentitySignal{}
+	for _, sig := range identity {
+		if sig.At >= now.Unix()-cfg.IdentityWindowS && sig.At <= now.Unix() {
+			identityByUser[sig.UserID] = append(identityByUser[sig.UserID], sig)
+		}
+	}
+	userSet := map[int]bool{}
 	for uid := range stats {
+		userSet[uid] = true
+	}
+	for uid := range activity {
+		userSet[uid] = true
+	}
+	userIDs := make([]int, 0, len(userSet))
+	for uid := range userSet {
 		userIDs = append(userIDs, uid)
 	}
 	sort.Ints(userIDs)
 
+	var findings []Finding
 	for _, uid := range userIDs {
 		s := stats[uid]
-		user := users[uid]
-		if user.ID == 0 {
-			user = User{ID: uid, Username: fmt.Sprintf("#%d", uid)}
+		if s == nil {
+			s = newUserStats()
 		}
-		var userFindings []Finding
+		user := userOrPlaceholder(users, uid)
+		var volume, shifts []Finding
+		signals := identityByUser[uid]
+
 		if len(s.activeDays) < cfg.MinBaselineActiveDays {
 			if f, ok := detectColdStart(cfg, tf, user, s); ok {
-				userFindings = append(userFindings, f)
+				shifts = append(shifts, f)
+				signals = append(signals, IdentitySignal{UserID: uid, Kind: "cold_start", At: now.Unix(), Summary: f.Summary})
+				if cfg.usd(f.ObservedQuota) >= cfg.VolumeMinExcessUSD {
+					volume = append(volume, f)
+				}
 			}
-			findings = append(findings, userFindings...)
+		} else {
+			if f, ok := detectDailySpike(cfg, tf, user, s); ok {
+				volume = append(volume, f)
+			}
+			if f, ok := detectModelShift(cfg, tf, user, s); ok {
+				shifts = append(shifts, f)
+			}
+			if f, ok := detectTokenShift(cfg, tf, user, s, tokenCreated); ok {
+				shifts = append(shifts, f)
+				signals = append(signals, IdentitySignal{UserID: uid, Kind: "new_token", At: now.Unix(), Summary: f.Summary})
+			}
+		}
+		var distill []Finding
+		if a, ok := activity[uid]; ok {
+			if a.RPMSpike {
+				volume = append(volume, rpmSpikeFinding(cfg, tf, user, a))
+			}
+			if a.DistillLike {
+				distill = append(distill, distillFinding(cfg, tf, user, a))
+			}
+		}
+
+		if len(volume) > 0 && len(signals) > 0 {
+			findings = append(findings, takeoverFinding(tf, user, append(volume, distill...), signals))
 			continue
 		}
-		spiked := false
-		if f, ok := detectDailySpike(cfg, tf, user, s); ok {
-			userFindings = append(userFindings, f)
-			spiked = true
-		}
-		if f, ok := detectWindowSpike(cfg, tf, user, s); ok {
-			userFindings = append(userFindings, f)
-			spiked = true
-		}
-		var shifts []Finding
-		if f, model, ok := detectModelShift(cfg, tf, user, s); ok {
-			globalShare := 0.0
-			if globalBaseTotal > 0 {
-				globalShare = float64(globalModelBase[model]) / float64(globalBaseTotal)
-			}
-			f.Evidence["global_baseline_share"] = round2(globalShare)
-			if globalShare < cfg.GlobalNewModelShare {
-				f.Severity = SeverityInfo
-				f.Summary += "（该系列在全站也是新近才有人用，可能是新模型上线）"
-				f.DedupeKey = dedupeKey(f.Rule, uid, tf.dateKey, f.Severity)
-			}
-			shifts = append(shifts, f)
-		}
-		if f, ok := detectTokenShift(cfg, tf, user, s, tokenCreated); ok {
-			shifts = append(shifts, f)
-		}
-		for _, f := range shifts {
-			if spiked && f.Severity == SeverityWarn {
-				f.Severity = SeverityCritical
-				f.Summary += "；同时用量突增"
-				f.DedupeKey = dedupeKey(f.Rule, uid, tf.dateKey, f.Severity)
-			}
-			userFindings = append(userFindings, f)
-		}
-		findings = append(findings, userFindings...)
+		findings = append(findings, volume...)
+		findings = append(findings, distill...)
+		findings = append(findings, shifts...)
 	}
 
 	sort.SliceStable(findings, func(i, j int) bool {
@@ -250,121 +261,144 @@ func dedupeKey(rule Rule, userID int, dateKey string, sev Severity) string {
 	return fmt.Sprintf("%s:%d:%s:%s", rule, userID, dateKey, sev)
 }
 
+// takeoverFinding 用量异常 + 换人迹象：合成一条 critical，证据里列出两边各自的发现。
+func takeoverFinding(tf timeFrame, user User, volume []Finding, signals []IdentitySignal) Finding {
+	sort.SliceStable(signals, func(i, j int) bool { return signals[i].At < signals[j].At })
+	var volumeText, signalText []string
+	var observed int64
+	start, end := tf.recentEnd, tf.todayStart
+	evidence := map[string]any{}
+	for _, f := range volume {
+		volumeText = append(volumeText, f.Summary)
+		observed = max(observed, f.ObservedQuota)
+		start, end = min(start, f.WindowStart), max(end, f.WindowEnd)
+		for k, v := range f.Evidence {
+			evidence[k] = v
+		}
+	}
+	seen := map[string]bool{}
+	var signalItems []map[string]any
+	for _, sig := range signals {
+		if seen[sig.Summary] {
+			continue
+		}
+		seen[sig.Summary] = true
+		signalText = append(signalText, sig.Summary)
+		signalItems = append(signalItems, map[string]any{"kind": sig.Kind, "at": sig.At, "summary": sig.Summary})
+	}
+	evidence["volume_findings"] = volumeText
+	evidence["identity_signals"] = signalItems
+	return Finding{
+		UserID:        user.ID,
+		Username:      user.Username,
+		Rule:          RuleTakeover,
+		Severity:      SeverityCritical,
+		WindowStart:   start,
+		WindowEnd:     end,
+		ObservedQuota: observed,
+		Summary:       "用量异常：" + strings.Join(volumeText, "；") + "。换人迹象：" + strings.Join(signalText, "；"),
+		Evidence:      evidence,
+		DedupeKey:     dedupeKey(RuleTakeover, user.ID, tf.dateKey, SeverityCritical),
+	}
+}
+
 func detectDailySpike(cfg Config, tf timeFrame, user User, s *userStats) (Finding, bool) {
 	today := s.sum(tf.todayStart, tf.recentEnd)
 	if today <= 0 {
 		return Finding{}, false
 	}
-	var same, all []float64
-	sameActive := 0
-	for d := 1; d <= cfg.BaselineDays; d++ {
-		dayStart := tf.todayStart - int64(d)*86400
-		v := float64(s.sum(dayStart, dayStart+86400))
-		all = append(all, v)
-		if isWeekend(time.Unix(dayStart, 0).In(cfg.Location).Weekday()) == tf.todayWeekend {
-			same = append(same, v)
-			if v > 0 {
-				sameActive++
-			}
-		}
-	}
-	values, dayType := same, "工作日"
-	if tf.todayWeekend {
-		dayType = "周末"
-	}
-	if sameActive < 3 {
-		values, dayType = all, "每天"
-	}
-	med := median(values)
-	sigma := math.Max(1.4826*mad(values, med), 0.25*med)
-	maxV := maxOf(values)
-	cur := float64(today)
-	excess := cur - med
-	if cur <= med+cfg.DailySigmaK*sigma || cur < med*cfg.DailyMinRatio || cur <= maxV*cfg.DailyAboveMaxRatio || excess < float64(cfg.quota(cfg.DailyMinExcessUSD)) {
+	days, dayType := usualDays(cfg, tf, s)
+	soFar := daySums(s, days, tf.recentEnd-tf.todayStart)
+	usualMax, usualMed := maxOf(soFar), median(soFar)
+	excess := float64(today) - usualMax
+	if excess < float64(cfg.quota(cfg.VolumeMinExcessUSD)) {
 		return Finding{}, false
-	}
-	sev := SeverityWarn
-	if excess >= float64(cfg.quota(cfg.CriticalMinUSD)) && cur >= cfg.CriticalMultiplier*math.Max(maxV, med) {
-		sev = SeverityCritical
 	}
 	return Finding{
 		UserID:        user.ID,
 		Username:      user.Username,
 		Rule:          RuleDailySpike,
-		Severity:      sev,
+		Severity:      SeverityInfo,
 		WindowStart:   tf.todayStart,
 		WindowEnd:     tf.recentEnd,
 		ObservedQuota: today,
-		BaselineQuota: int64(med),
-		Summary: fmt.Sprintf("今天截至 %s 已消耗 $%.2f，超过平时%s一整天（中位 $%.2f、最高 $%.2f）",
-			tf.clock, cfg.usd(today), dayType, cfg.usd(int64(med)), cfg.usd(int64(maxV))),
+		BaselineQuota: int64(usualMax),
+		Summary: fmt.Sprintf("今天截至 %s 已消耗 $%.2f，比平时%s同一时刻的最高 $%.2f 多出 $%.2f",
+			tf.clock, cfg.usd(today), dayTypeLabel(dayType), cfg.usd(int64(usualMax)), cfg.usd(int64(excess))),
 		Evidence: map[string]any{
-			"today_usd":   round2(cfg.usd(today)),
-			"median_usd":  round2(cfg.usd(int64(med))),
-			"max_usd":     round2(cfg.usd(int64(maxV))),
-			"sigma_usd":   round2(cfg.usd(int64(sigma))),
-			"day_type":    dayType,
-			"active_days": len(s.activeDays),
-			"models":      topModels(cfg, s.modelToday, nil, 5),
+			"today_usd":        round2(cfg.usd(today)),
+			"usual_max_usd":    round2(cfg.usd(int64(usualMax))),
+			"usual_median_usd": round2(cfg.usd(int64(usualMed))),
+			"excess_usd":       round2(cfg.usd(int64(excess))),
+			"day_type":         dayType,
+			"active_days":      len(s.activeDays),
+			"models":           topModels(cfg, s.modelToday, nil, 5),
 		},
-		DedupeKey: dedupeKey(RuleDailySpike, user.ID, tf.dateKey, sev),
+		DedupeKey: dedupeKey(RuleDailySpike, user.ID, tf.dateKey, SeverityInfo),
 	}, true
 }
 
-func detectWindowSpike(cfg Config, tf timeFrame, user User, s *userStats) (Finding, bool) {
-	recent := s.sum(tf.recentStart, tf.recentEnd)
-	if recent <= 0 {
-		return Finding{}, false
+func dayTypeLabel(dayType string) string {
+	switch dayType {
+	case "weekday":
+		return "工作日"
+	case "weekend":
+		return "周末"
 	}
-	span := int64(cfg.RecentHours) * 3600
-	var hist []float64
-	for d := 1; d <= cfg.BaselineDays; d++ {
-		for shift := int64(-2); shift <= 2; shift++ {
-			end := tf.recentEnd - int64(d)*86400 + shift*3600
-			start := end - span
-			if start < tf.baseStart || end > tf.todayStart {
-				continue
-			}
-			hist = append(hist, float64(s.sum(start, end)))
-		}
-	}
-	maxH := maxOf(hist)
-	medH := median(hist)
-	cur := float64(recent)
-	excess := cur - medH
-	if cur <= maxH*cfg.WindowRatioVsMax || excess < float64(cfg.quota(cfg.WindowMinExcessUSD)) {
-		return Finding{}, false
-	}
-	sev := SeverityWarn
-	if cur >= cfg.CriticalMultiplier*maxH && excess >= float64(cfg.quota(cfg.CriticalMinUSD)) {
-		sev = SeverityCritical
-	}
+	return "每天"
+}
+
+func rpmSpikeFinding(cfg Config, tf timeFrame, user User, a ActivitySummary) Finding {
+	span := int64(max(cfg.RPMWindowBuckets, 1)) * ActivityBucketSeconds
+	ratio := a.PeakRPM / math.Max(a.BaselineRPM, 1)
 	return Finding{
-		UserID:        user.ID,
-		Username:      user.Username,
-		Rule:          RuleWindowSpike,
-		Severity:      sev,
-		WindowStart:   tf.recentStart,
-		WindowEnd:     tf.recentEnd,
-		ObservedQuota: recent,
-		BaselineQuota: int64(maxH),
-		Summary: fmt.Sprintf("近 %d 小时消耗 $%.2f，过去 %d 天同时段最高 $%.2f、中位 $%.2f",
-			cfg.RecentHours, cfg.usd(recent), cfg.BaselineDays, cfg.usd(int64(maxH)), cfg.usd(int64(medH))),
+		UserID:      user.ID,
+		Username:    user.Username,
+		Rule:        RuleRPMSpike,
+		Severity:    SeverityInfo,
+		WindowStart: a.PeakAt,
+		WindowEnd:   a.PeakAt + span,
+		Summary: fmt.Sprintf("%s 起 %d 分钟平均 %.0f RPM，是平时（%.1f RPM）的 %.1f 倍",
+			time.Unix(a.PeakAt, 0).In(cfg.Location).Format("15:04"), span/60, a.PeakRPM, a.BaselineRPM, ratio),
 		Evidence: map[string]any{
-			"recent_usd":   round2(cfg.usd(recent)),
-			"hist_max_usd": round2(cfg.usd(int64(maxH))),
-			"hist_med_usd": round2(cfg.usd(int64(medH))),
-			"models":       topModels(cfg, s.modelRecent, nil, 5),
+			"peak_rpm":     a.PeakRPM,
+			"baseline_rpm": a.BaselineRPM,
+			"rpm_ratio":    round2(ratio),
+			"peak_at":      a.PeakAt,
 		},
-		DedupeKey: dedupeKey(RuleWindowSpike, user.ID, tf.dateKey, sev),
-	}, true
+		DedupeKey: dedupeKey(RuleRPMSpike, user.ID, tf.dateKey, SeverityInfo),
+	}
 }
 
-func detectModelShift(cfg Config, tf timeFrame, user User, s *userStats) (Finding, string, bool) {
+func distillFinding(cfg Config, tf timeFrame, user User, a ActivitySummary) Finding {
+	span := int64(max(cfg.RPMWindowBuckets, 1)) * ActivityBucketSeconds
+	return Finding{
+		UserID:      user.ID,
+		Username:    user.Username,
+		Rule:        RuleDistillLike,
+		Severity:    SeverityInfo,
+		WindowStart: a.DistillAt,
+		WindowEnd:   a.DistillAt + span,
+		Summary: fmt.Sprintf("%s 起 %d 分钟平均 %.0f RPM，非流式 %.0f%%（平时 %.0f%%），平均每次输入 %.0f token（平时 %.0f）",
+			time.Unix(a.DistillAt, 0).In(cfg.Location).Format("15:04"), span/60, a.DistillRPM,
+			a.DistillStreamless*100, a.BaselineStreamless*100, a.DistillAvgPrompt, a.BaselineAvgPrompt),
+		Evidence: map[string]any{
+			"distill_rpm":         a.DistillRPM,
+			"streamless_share":    a.DistillStreamless,
+			"baseline_streamless": a.BaselineStreamless,
+			"avg_prompt_tokens":   a.DistillAvgPrompt,
+			"baseline_avg_prompt": a.BaselineAvgPrompt,
+			"distill_windows":     a.DistillWindows,
+		},
+		DedupeKey: dedupeKey(RuleDistillLike, user.ID, tf.dateKey, SeverityInfo),
+	}
+}
+
+func detectModelShift(cfg Config, tf timeFrame, user User, s *userStats) (Finding, bool) {
 	baseTotal := sumMap(s.modelBase)
 	recent := sumMap(s.modelRecent)
 	if cfg.usd(baseTotal) < cfg.ModelBaselineMin || recent <= 0 {
-		return Finding{}, "", false
+		return Finding{}, false
 	}
 	var rare int64
 	dominant, dominantQ := "", int64(0)
@@ -379,7 +413,7 @@ func detectModelShift(cfg Config, tf timeFrame, user User, s *userStats) (Findin
 	}
 	share := float64(rare) / float64(recent)
 	if share < cfg.ModelShiftShare || cfg.usd(rare) < cfg.ModelShiftMinUSD {
-		return Finding{}, "", false
+		return Finding{}, false
 	}
 	baseShare := float64(s.modelBase[dominant]) / float64(baseTotal)
 	shown, shownQ := dominant, int64(0)
@@ -392,7 +426,7 @@ func detectModelShift(cfg Config, tf timeFrame, user User, s *userStats) (Findin
 		UserID:        user.ID,
 		Username:      user.Username,
 		Rule:          RuleModelShift,
-		Severity:      SeverityWarn,
+		Severity:      SeverityInfo,
 		WindowStart:   tf.recentStart,
 		WindowEnd:     tf.recentEnd,
 		ObservedQuota: rare,
@@ -407,35 +441,40 @@ func detectModelShift(cfg Config, tf timeFrame, user User, s *userStats) (Findin
 			"recent_models":   topModels(cfg, s.modelRecent, s.modelBase, 5),
 			"baseline_models": topModels(cfg, s.modelBase, nil, 5),
 		},
-		DedupeKey: dedupeKey(RuleModelShift, user.ID, tf.dateKey, SeverityWarn),
-	}, dominant, true
+		DedupeKey: dedupeKey(RuleModelShift, user.ID, tf.dateKey, SeverityInfo),
+	}, true
 }
 
+// detectTokenShift 今天的消耗有相当比例来自基线期没花过钱的令牌（新建或沉睡的 Key 成为主力）。
 func detectTokenShift(cfg Config, tf timeFrame, user User, s *userStats, tokenCreated map[int]int64) (Finding, bool) {
-	recent := int64(0)
-	var fresh int64
+	var today, fresh int64
 	type tokenUse struct {
 		ID      int
 		Quota   int64
 		Created int64
 	}
 	var freshTokens []tokenUse
-	for id, q := range s.tokenRecent {
-		recent += q
+	for id, q := range s.tokenToday {
+		today += q
 		if s.tokenBase[id] > 0 {
 			continue
 		}
 		fresh += q
 		freshTokens = append(freshTokens, tokenUse{ID: id, Quota: q, Created: tokenCreated[id]})
 	}
-	if recent <= 0 {
+	if today <= 0 {
 		return Finding{}, false
 	}
-	share := float64(fresh) / float64(recent)
+	share := float64(fresh) / float64(today)
 	if share < cfg.TokenShiftShare || cfg.usd(fresh) < cfg.TokenShiftMinUSD {
 		return Finding{}, false
 	}
-	sort.Slice(freshTokens, func(i, j int) bool { return freshTokens[i].Quota > freshTokens[j].Quota })
+	sort.Slice(freshTokens, func(i, j int) bool {
+		if freshTokens[i].Quota != freshTokens[j].Quota {
+			return freshTokens[i].Quota > freshTokens[j].Quota
+		}
+		return freshTokens[i].ID < freshTokens[j].ID
+	})
 	var ev []map[string]any
 	newlyCreated := 0
 	for _, t := range freshTokens {
@@ -450,36 +489,33 @@ func detectTokenShift(cfg Config, tf timeFrame, user User, s *userStats, tokenCr
 	}
 	note := "基线期没用过的 Key"
 	if newlyCreated > 0 {
-		note = "24 小时内新建的 Key"
+		note = "近 24 小时新建的 Key"
 	}
 	return Finding{
 		UserID:        user.ID,
 		Username:      user.Username,
 		Rule:          RuleTokenShift,
-		Severity:      SeverityWarn,
-		WindowStart:   tf.recentStart,
+		Severity:      SeverityInfo,
+		WindowStart:   tf.todayStart,
 		WindowEnd:     tf.recentEnd,
 		ObservedQuota: fresh,
-		Summary: fmt.Sprintf("近 %d 小时 $%.2f 中有 %.0f%% 来自%s（令牌 #%d 等 %d 个）",
-			cfg.RecentHours, cfg.usd(recent), share*100, note, freshTokens[0].ID, len(freshTokens)),
+		Summary: fmt.Sprintf("今天 $%.2f 中有 %.0f%% 来自%s（令牌 #%d 等 %d 个）",
+			cfg.usd(today), share*100, note, freshTokens[0].ID, len(freshTokens)),
 		Evidence: map[string]any{
-			"recent_usd":  round2(cfg.usd(recent)),
+			"today_usd":   round2(cfg.usd(today)),
 			"fresh_share": round2(share),
 			"tokens":      ev,
 		},
-		DedupeKey: dedupeKey(RuleTokenShift, user.ID, tf.dateKey, SeverityWarn),
+		DedupeKey: dedupeKey(RuleTokenShift, user.ID, tf.dateKey, SeverityInfo),
 	}, true
 }
 
+// detectColdStart 基线期活跃天数不足的新号 / 沉睡号今天开始消耗。
 func detectColdStart(cfg Config, tf timeFrame, user User, s *userStats) (Finding, bool) {
 	today := s.sum(tf.todayStart, tf.recentEnd)
 	usd := cfg.usd(today)
-	if usd < cfg.ColdStartWarnUSD {
+	if usd < cfg.ColdStartMinUSD {
 		return Finding{}, false
-	}
-	sev := SeverityWarn
-	if usd >= cfg.ColdStartCriticalUSD {
-		sev = SeverityCritical
 	}
 	who := fmt.Sprintf("过去 %d 天只有 %d 天有消耗", cfg.BaselineDays, len(s.activeDays))
 	if user.CreatedAt > 0 && tf.recentEnd-user.CreatedAt < int64(cfg.BaselineDays)*86400 {
@@ -489,7 +525,7 @@ func detectColdStart(cfg Config, tf timeFrame, user User, s *userStats) (Finding
 		UserID:        user.ID,
 		Username:      user.Username,
 		Rule:          RuleColdStart,
-		Severity:      sev,
+		Severity:      SeverityInfo,
 		WindowStart:   tf.todayStart,
 		WindowEnd:     tf.recentEnd,
 		ObservedQuota: today,
@@ -500,8 +536,8 @@ func detectColdStart(cfg Config, tf timeFrame, user User, s *userStats) (Finding
 			"created_at":  user.CreatedAt,
 			"models":      topModels(cfg, s.modelToday, nil, 5),
 		},
-		// 新号前几天每天都会满足条件，按周去重：同一个号一周只报一次（升级为 critical 时再报一次）
-		DedupeKey: dedupeKey(RuleColdStart, user.ID, tf.weekKey, sev),
+		// 新号前几天每天都会满足条件，按周去重：同一个号一周只记一次
+		DedupeKey: dedupeKey(RuleColdStart, user.ID, tf.weekKey, SeverityInfo),
 	}, true
 }
 

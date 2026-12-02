@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"strconv"
 	"strings"
 	"time"
 
@@ -26,6 +27,15 @@ import (
 //	USAGE_ANOMALY_TG_MENTION              critical 消息末尾 @ 谁，逗号分隔
 //	USAGE_ANOMALY_NOTIFY_MIN_SEVERITY     info / warn / critical，默认 warn
 //	USAGE_ANOMALY_COOLDOWN_HOURS          同一用户用量类 warn 的推送冷却，默认 6
+//
+// 检测阈值（不配用 usageanomaly.DefaultConfig 的默认值）：
+//
+//	USAGE_ANOMALY_VOLUME_MIN_EXCESS_USD   比自己平时同一时刻最高多花多少算用量异常，默认 3000
+//	USAGE_ANOMALY_DEVIATION_NOTICE_USD    看板偏离标黄的门槛，默认 1000
+//	USAGE_ANOMALY_RPM_SPIKE_RATIO         30 分钟 RPM 超过平时 p99 几倍算暴涨，默认 3
+//	USAGE_ANOMALY_RPM_SPIKE_MIN           且至少多少 RPM，默认 20
+//	USAGE_ANOMALY_DISTILL_MIN_RPM         判「像蒸馏」的窗口至少多少 RPM，默认 10
+//	USAGE_ANOMALY_IDENTITY_WINDOW_HOURS   换人迹象往前看几小时，默认 72
 
 // usageAnomalyTelegramAPI Telegram Bot API 地址，测试里换成本地假服务。
 var usageAnomalyTelegramAPI = "https://api.telegram.org"
@@ -36,10 +46,16 @@ var usageAnomalyUsageRules = []string{
 	string(usageanomaly.RuleModelShift),
 	string(usageanomaly.RuleTokenShift),
 	string(usageanomaly.RuleColdStart),
+	string(usageanomaly.RuleRPMSpike),
+	string(usageanomaly.RuleDistillLike),
+	string(usageanomaly.RuleTakeover),
 }
 
 var usageAnomalyRuleLabels = map[usageanomaly.Rule]string{
-	usageanomaly.RuleDailySpike:  "当日用量突增",
+	usageanomaly.RuleTakeover:    "疑似盗用（用量异常 + 换人迹象）",
+	usageanomaly.RuleRPMSpike:    "RPM 暴涨",
+	usageanomaly.RuleDistillLike: "请求像蒸馏",
+	usageanomaly.RuleDailySpike:  "当日多花",
 	usageanomaly.RuleWindowSpike: "短时用量突增",
 	usageanomaly.RuleModelShift:  "模型结构突变",
 	usageanomaly.RuleTokenShift:  "新 Key 成为主力",
@@ -57,13 +73,40 @@ func UsageAnomalyRuleLabel(rule string) string {
 	return rule
 }
 
+// usageAnomalyConfig 默认阈值叠加环境变量；检测和看板用同一份，看板的「偏离」才和推送口径一致。
+func usageAnomalyConfig() usageanomaly.Config {
+	cfg := usageanomaly.DefaultConfig()
+	envFloat := func(name string, target *float64) {
+		raw := strings.TrimSpace(os.Getenv(name))
+		if raw == "" {
+			return
+		}
+		v, err := strconv.ParseFloat(raw, 64)
+		if err != nil || v <= 0 {
+			common.SysError(fmt.Sprintf("usage anomaly: ignore invalid %s=%q", name, raw))
+			return
+		}
+		*target = v
+	}
+	envFloat("USAGE_ANOMALY_VOLUME_MIN_EXCESS_USD", &cfg.VolumeMinExcessUSD)
+	envFloat("USAGE_ANOMALY_DEVIATION_NOTICE_USD", &cfg.DeviationNoticeUSD)
+	envFloat("USAGE_ANOMALY_RPM_SPIKE_RATIO", &cfg.RPMSpikeRatio)
+	envFloat("USAGE_ANOMALY_RPM_SPIKE_MIN", &cfg.RPMSpikeMin)
+	envFloat("USAGE_ANOMALY_DISTILL_MIN_RPM", &cfg.DistillMinRPM)
+	if hours := common.GetEnvOrDefault("USAGE_ANOMALY_IDENTITY_WINDOW_HOURS", 0); hours > 0 {
+		cfg.IdentityWindowS = int64(hours) * 3600
+	}
+	return cfg
+}
+
 type usageAnomalyMonitor struct {
-	cfg          usageanomaly.Config
-	baselineDate string
-	baselineRows []usageanomaly.Usage
-	knownIPs     map[int]map[string]bool
-	knownIPsEnd  int64
-	knownIPsAt   int64
+	cfg              usageanomaly.Config
+	baselineDate     string
+	baselineRows     []usageanomaly.Usage
+	baselineActivity []usageanomaly.Activity
+	knownIPs         map[int]map[string]bool
+	knownIPsEnd      int64
+	knownIPsAt       int64
 }
 
 // StartUsageAnomalyMonitor 启动用量异常监测循环（仅主节点）。
@@ -76,7 +119,7 @@ func StartUsageAnomalyMonitor() {
 		return
 	}
 	interval := time.Duration(max(common.GetEnvOrDefault("USAGE_ANOMALY_INTERVAL_MINUTES", 10), 1)) * time.Minute
-	m := &usageAnomalyMonitor{cfg: usageanomaly.DefaultConfig()}
+	m := &usageAnomalyMonitor{cfg: usageAnomalyConfig()}
 	go func() {
 		// 等各节点把启动前的用量缓存落库后再跑第一轮
 		time.Sleep(3 * time.Minute)
@@ -110,12 +153,23 @@ func (m *usageAnomalyMonitor) run(now time.Time) error {
 		if err != nil {
 			return fmt.Errorf("load baseline usage: %w", err)
 		}
-		m.baselineRows, m.baselineDate = rows, dateKey
+		activity, err := model.LoadActivityForAnomaly(todayStart-int64(cfg.ActivityBaselineDays)*86400, todayStart, 0)
+		if err != nil {
+			return fmt.Errorf("load baseline activity: %w", err)
+		}
+		m.baselineRows, m.baselineActivity, m.baselineDate = rows, activity, dateKey
 	}
 	todayRows, err := model.LoadUsageForAnomaly(todayStart, now.Unix()+3600)
 	if err != nil {
 		return fmt.Errorf("load today usage: %w", err)
 	}
+	todayActivity, err := model.LoadActivityForAnomaly(todayStart, now.Unix()+usageanomaly.ActivityBucketSeconds, 0)
+	if err != nil {
+		return fmt.Errorf("load today activity: %w", err)
+	}
+	activityRows := make([]usageanomaly.Activity, 0, len(m.baselineActivity)+len(todayActivity))
+	activityRows = append(append(activityRows, m.baselineActivity...), todayActivity...)
+	activity := usageanomaly.SummarizeActivity(cfg, todayStart, activityRows)
 	rows := make([]usageanomaly.Usage, 0, len(m.baselineRows)+len(todayRows))
 	rows = append(append(rows, m.baselineRows...), todayRows...)
 
@@ -125,9 +179,13 @@ func (m *usageAnomalyMonitor) run(now time.Time) error {
 		userIDs[r.UserID] = true
 		tokenIDs[r.TokenID] = true
 	}
+	for uid := range activity {
+		userIDs[uid] = true
+	}
 
-	// 已知登录 IP 每小时刷新一次；审计事件从已知 IP 的截止点读起，两段首尾相接，不漏不重
-	lookback := now.Unix() - cfg.TargetUpdateWindowS - 3600
+	// 已知登录 IP 每小时刷新一次；审计事件从已知 IP 的截止点读起，两段首尾相接，不漏不重。
+	// 往前读到换人迹象的窗口，用量异常才能和几天前的新 IP 登录、改资料对上。
+	lookback := now.Unix() - max(cfg.TargetUpdateWindowS, cfg.IdentityWindowS) - 3600
 	if m.knownIPs == nil || now.Unix()-m.knownIPsAt >= 3600 {
 		known, err := model.LoadKnownLoginIPs(lookback-90*86400, lookback)
 		if err != nil {
@@ -155,8 +213,10 @@ func (m *usageAnomalyMonitor) run(now time.Time) error {
 		return fmt.Errorf("load tokens: %w", err)
 	}
 
-	findings := usageanomaly.Detect(now, cfg, users, tokenCreated, rows)
-	findings = append(findings, usageanomaly.DetectAudit(cfg, events, m.knownIPs, users)...)
+	auditFindings := usageanomaly.DetectAudit(cfg, events, m.knownIPs, users)
+	identity := usageanomaly.IdentitySignalsFromAudit(auditFindings)
+	findings := usageanomaly.Detect(now, cfg, users, tokenCreated, rows, activity, identity)
+	findings = append(findings, auditFindings...)
 	if len(findings) == 0 {
 		return nil
 	}

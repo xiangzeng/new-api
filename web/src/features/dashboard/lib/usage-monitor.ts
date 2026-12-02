@@ -21,6 +21,7 @@ import type {
   AnomalySeverity,
   AnomalySeverityCounts,
   MonitorDayType,
+  MonitorDeviationLevel,
   MonitorUserSummary,
 } from '../types'
 
@@ -38,7 +39,10 @@ export const MONITOR_DAY_TYPE_LABEL_KEYS: Record<MonitorDayType, string> = {
 // ============================================================================
 
 export const ANOMALY_RULE_LABEL_KEYS: Record<string, string> = {
-  daily_spike: 'Daily usage spike',
+  takeover: 'Suspected takeover',
+  rpm_spike: 'RPM spike',
+  distill_like: 'Distillation-like requests',
+  daily_spike: 'Spending far above usual',
   window_spike: 'Short-term usage spike',
   model_shift: 'Model mix shift',
   token_shift: 'New key became primary',
@@ -78,29 +82,32 @@ export function openAlertTotal(counts?: AnomalySeverityCounts): number {
   return (counts.critical ?? 0) + (counts.warn ?? 0) + (counts.info ?? 0)
 }
 
-export type DeviationLevel = 'none' | 'elevated' | 'high'
-
-/** Ratio at which a deviation is shown as elevated even if not flagged. */
-const ELEVATED_DEVIATION_RATIO = 1.5
-
-export function deviationLevel(
-  user: Pick<MonitorUserSummary, 'baseline_ready' | 'deviation' | 'deviating'>
-): DeviationLevel {
-  if (!user.baseline_ready || user.deviation <= 0) return 'none'
-  if (user.deviating) return 'high'
-  if (user.deviation >= ELEVATED_DEVIATION_RATIO) return 'elevated'
-  return 'none'
+/** Open alerts that matter: warnings and critical ones (info only shows on the dashboard). */
+export function openWarnAlertTotal(counts?: AnomalySeverityCounts): number {
+  if (!counts) return 0
+  return (counts.critical ?? 0) + (counts.warn ?? 0)
 }
 
-/** A user needs attention when usage deviates, a new model family shows up, or alerts are open. */
+export function deviationLevel(
+  user: Pick<MonitorUserSummary, 'deviation_level'>
+): MonitorDeviationLevel {
+  return user.deviation_level ?? 'none'
+}
+
+/**
+ * A user needs attention when spending is above their own normal ceiling,
+ * request rhythm changed (RPM spike / distillation-like), or warnings are open.
+ * Info-only alerts and model-mix changes alone do not count.
+ */
 export function isFlaggedUser(
   user: MonitorUserSummary,
   openAlerts?: AnomalySeverityCounts
 ): boolean {
   return (
-    user.deviating ||
-    (user.new_families?.length ?? 0) > 0 ||
-    openAlertTotal(openAlerts) > 0
+    deviationLevel(user) !== 'none' ||
+    Boolean(user.activity?.rpm_spike) ||
+    Boolean(user.activity?.distill_like) ||
+    openWarnAlertTotal(openAlerts) > 0
   )
 }
 
@@ -140,6 +147,18 @@ export function parseEvidence(raw: string | null | undefined) {
 
 const EVIDENCE_LABEL_KEYS: Record<string, string> = {
   today_usd: 'Spent today',
+  usual_max_usd: 'Usual max at this time',
+  usual_median_usd: 'Usual median at this time',
+  excess_usd: 'Above usual max',
+  peak_rpm: 'Peak RPM (30 min)',
+  baseline_rpm: 'Usual RPM (p99)',
+  rpm_ratio: 'RPM vs usual',
+  distill_rpm: 'RPM in window',
+  streamless_share: 'Non-streaming share',
+  baseline_streamless: 'Usual non-streaming share',
+  avg_prompt_tokens: 'Avg input tokens',
+  baseline_avg_prompt: 'Usual avg input tokens',
+  distill_windows: 'Matching 10-minute windows',
   recent_usd: 'Spent in window',
   median_usd: 'Usual (median)',
   max_usd: 'Usual (max)',
@@ -169,7 +188,10 @@ function formatEvidenceValue(key: string, value: unknown): string | null {
   if (value == null || typeof value === 'object') return null
   if (typeof value === 'number') {
     if (key.endsWith('_usd')) return `$${value.toFixed(2)}`
-    if (key.endsWith('_share')) return `${Math.round(value * 100)}%`
+    if (key.endsWith('_share') || key === 'baseline_streamless') {
+      return `${Math.round(value * 100)}%`
+    }
+    if (key === 'rpm_ratio') return `${value.toFixed(1)}×`
   }
   return String(value)
 }
@@ -226,6 +248,32 @@ export function formatShare(share: number): string {
   return `${Math.round(share * 100)}%`
 }
 
-export function formatDeviation(deviation: number): string {
-  return `${deviation >= 10 ? Math.round(deviation) : deviation.toFixed(1)}×`
+export function formatRPM(rpm: number): string {
+  return rpm >= 10 ? String(Math.round(rpm)) : rpm.toFixed(1)
+}
+
+/** Text lines attached to a suspected takeover: what was unusual, and what suggests someone else. */
+export function evidenceNotes(
+  evidence: Record<string, unknown>
+): { key: 'volume_findings' | 'identity_signals'; items: string[] }[] {
+  const notes: {
+    key: 'volume_findings' | 'identity_signals'
+    items: string[]
+  }[] = []
+  const volume = evidence.volume_findings
+  if (Array.isArray(volume)) {
+    const items = volume.filter((v): v is string => typeof v === 'string')
+    if (items.length > 0) notes.push({ key: 'volume_findings', items })
+  }
+  const identity = evidence.identity_signals
+  if (Array.isArray(identity)) {
+    const items: string[] = []
+    for (const entry of identity) {
+      if (!entry || typeof entry !== 'object') continue
+      const summary = (entry as Record<string, unknown>).summary
+      if (typeof summary === 'string' && summary) items.push(summary)
+    }
+    if (items.length > 0) notes.push({ key: 'identity_signals', items })
+  }
+  return notes
 }

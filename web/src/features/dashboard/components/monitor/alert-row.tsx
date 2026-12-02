@@ -34,6 +34,7 @@ import {
   anomalyRuleLabelKey,
   evidenceEntries,
   evidenceLists,
+  evidenceNotes,
   formatShare,
   parseEvidence,
 } from '@/features/dashboard/lib/usage-monitor'
@@ -180,6 +181,7 @@ function AlertDetail(props: AlertDetailProps) {
   )
   const entries = evidenceEntries(evidence)
   const lists = evidenceLists(evidence)
+  const notes = evidenceNotes(evidence)
   const isOpen = event.status === ANOMALY_STATUS.open
 
   const relatedQuery = useQuery({
@@ -216,6 +218,21 @@ function AlertDetail(props: AlertDetailProps) {
           </span>
         ))}
       </div>
+
+      {notes.map((note) => (
+        <div key={note.key} className='space-y-0.5'>
+          <div className='text-muted-foreground'>
+            {note.key === 'volume_findings'
+              ? t('What was unusual')
+              : t('Signs someone else is using it')}
+          </div>
+          <ul className='list-disc space-y-0.5 pl-4'>
+            {note.items.map((item) => (
+              <li key={item}>{item}</li>
+            ))}
+          </ul>
+        </div>
+      ))}
 
       {lists.map((list) => (
         <div key={list.key} className='flex flex-wrap items-center gap-1'>

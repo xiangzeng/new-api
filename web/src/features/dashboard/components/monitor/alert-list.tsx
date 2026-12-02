@@ -35,7 +35,7 @@ import {
   USAGE_MONITOR_QUERY_KEY,
 } from '@/features/dashboard/lib/usage-monitor'
 import type {
-  AnomalySeverity,
+  AnomalySeverityFilter,
   AnomalyStatusFilter,
 } from '@/features/dashboard/types'
 
@@ -57,7 +57,8 @@ interface AlertListProps {
 export function AlertList(props: AlertListProps) {
   const { t } = useTranslation()
   const [status, setStatus] = useState<AnomalyStatusFilter>('open')
-  const [severity, setSeverity] = useState<AnomalySeverity | ''>('')
+  // Info alerts are dashboard-only context; the list starts at warnings so it stays short.
+  const [severity, setSeverity] = useState<AnomalySeverityFilter>('warn_up')
   const [rule, setRule] = useState('')
   const [keyword, setKeyword] = useState('')
   const [page, setPage] = useState(1)
@@ -117,10 +118,13 @@ export function AlertList(props: AlertListProps) {
             aria-label={t('Severity')}
             value={severity}
             onChange={(e) => {
-              setSeverity(e.target.value as AnomalySeverity | '')
+              setSeverity(e.target.value as AnomalySeverityFilter)
               resetPage()
             }}
           >
+            <NativeSelectOption value='warn_up'>
+              {t('Warnings and above')}
+            </NativeSelectOption>
             <NativeSelectOption value=''>
               {t('All severities')}
             </NativeSelectOption>

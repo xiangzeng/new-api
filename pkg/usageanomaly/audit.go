@@ -186,6 +186,43 @@ func DetectAudit(cfg Config, events []AuditEvent, knownIPs map[int]map[string]bo
 	return findings
 }
 
+// identityAdminActions 会让「之后用这个账号的人」可能已经换了的管理动作。
+var identityAdminActions = map[string]bool{
+	"user.update": true, "user.manage": true, "user.quota_add": true, "user.quota_override": true,
+}
+
+// IdentitySignalsFromAudit 从审计类发现里取出「换人迹象」，交给 Detect 和用量异常对照：
+//   - 管理员从没见过的 IP 登录，或客户在管理员改过账号后从新 IP 登录（new_ip_login，warn 及以上）；
+//     客户单纯换个 IP 登录不算：回放 59 天客户新 IP 登录有 119 次，大多是家宽 / 代理换 IP。
+//   - 新 IP 登录后查看完整 Key（key_view）；
+//   - 非 root 管理员改过这个账号的资料 / 状态，或给它加过额度（admin_change）。
+//     root 的日常操作（给客户充值、改资料）不算，否则客户充完值一用量大就会误报。
+func IdentitySignalsFromAudit(findings []Finding) []IdentitySignal {
+	var out []IdentitySignal
+	for _, f := range findings {
+		switch f.Rule {
+		case RuleNewIPLogin:
+			if f.Severity == SeverityInfo {
+				continue
+			}
+			out = append(out, IdentitySignal{UserID: f.UserID, Kind: "new_ip_login", At: f.WindowStart, Summary: f.Summary})
+		case RuleKeyView:
+			out = append(out, IdentitySignal{UserID: f.UserID, Kind: "key_view", At: f.WindowEnd, Summary: f.Summary})
+		case RuleAdminOp:
+			if f.Severity == SeverityInfo {
+				continue
+			}
+			target, _ := f.Evidence["target_user_id"].(int)
+			action, _ := f.Evidence["action"].(string)
+			if target <= 0 || !identityAdminActions[action] {
+				continue
+			}
+			out = append(out, IdentitySignal{UserID: target, Kind: "admin_change", At: f.WindowStart, Summary: f.Summary})
+		}
+	}
+	return out
+}
+
 // IPNetworkKey 把 IP 归到网段（IPv4 /24、IPv6 /48），同一宽带 / 运营商内换 IP 不算新 IP。
 func IPNetworkKey(ip string) string {
 	parsed := net.ParseIP(strings.TrimSpace(ip))

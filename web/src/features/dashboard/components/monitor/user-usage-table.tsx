@@ -36,10 +36,12 @@ import {
   TableRow,
 } from '@/components/ui/table'
 import {
+  MONITOR_DAY_TYPE_LABEL_KEYS,
   deviationLevel,
   filterMonitorUsers,
-  formatDeviation,
+  formatRPM,
   openAlertTotal,
+  openWarnAlertTotal,
 } from '@/features/dashboard/lib/usage-monitor'
 import type {
   AnomalySeverityCounts,
@@ -51,13 +53,15 @@ import { cn } from '@/lib/utils'
 import { FamilyChip } from './labels'
 import { MiniBars } from './mini-bars'
 
-type SortKey = 'deviation' | 'today' | 'usual' | 'alerts'
+type SortKey = 'deviation' | 'today' | 'usual' | 'rpm' | 'alerts'
 
 const DEVIATION_CLASSES = {
-  none: 'bg-muted text-muted-foreground',
-  elevated: 'bg-warning/15 text-warning',
+  none: 'text-muted-foreground',
+  notice: 'bg-warning/15 text-warning',
   high: 'bg-destructive/15 text-destructive',
 } as const
+
+const DEVIATION_RANK = { none: 0, notice: 1, high: 2 } as const
 
 interface UserUsageTableProps {
   users: MonitorUserSummary[]
@@ -80,13 +84,21 @@ export function UserUsageTable(props: UserUsageTableProps) {
     const value = (u: MonitorUserSummary): number => {
       if (sortKey === 'today') return u.today
       if (sortKey === 'usual') return u.usual_day
-      if (sortKey === 'alerts') {
-        return openAlertTotal(props.openAlertsByUser[String(u.user_id)])
+      if (sortKey === 'rpm') {
+        return u.activity?.baseline_rpm
+          ? u.activity.peak_rpm / u.activity.baseline_rpm
+          : 0
       }
-      return u.deviation
+      if (sortKey === 'alerts') {
+        return openWarnAlertTotal(props.openAlertsByUser[String(u.user_id)])
+      }
+      return DEVIATION_RANK[deviationLevel(u)]
     }
     return [...filtered].sort(
-      (a, b) => value(b) - value(a) || b.today - a.today
+      (a, b) =>
+        value(b) - value(a) ||
+        b.excess_over_max - a.excess_over_max ||
+        b.today - a.today
     )
   }, [props.users, props.openAlertsByUser, flaggedOnly, keyword, sortKey])
 
@@ -127,7 +139,7 @@ export function UserUsageTable(props: UserUsageTableProps) {
               htmlFor='usage-monitor-flagged-only'
               className='text-xs font-normal'
             >
-              {t('Only users that deviate or have alerts')}
+              {t('Only users that need attention')}
             </Label>
           </div>
           <Input
@@ -154,10 +166,11 @@ export function UserUsageTable(props: UserUsageTableProps) {
               <TableHead>{t('Daily spend, last 7 days')}</TableHead>
               {sortableHead('today', t('Today so far'), 'text-right')}
               {sortableHead('usual', t('Usual day'), 'text-right')}
-              {sortableHead('deviation', t('Deviation'))}
+              {sortableHead('deviation', t('Above usual max'), 'text-right')}
+              {sortableHead('rpm', t('RPM (30 min)'), 'text-right')}
               <TableHead>{t('Main models today')}</TableHead>
               <TableHead>{t('Usual models')}</TableHead>
-              {sortableHead('alerts', t('Open alerts'), 'text-right')}
+              {sortableHead('alerts', t('Alerts'), 'text-right')}
             </TableRow>
           </TableHeader>
           <TableBody>
@@ -203,7 +216,9 @@ function UserRow(props: UserRowProps) {
   const { t } = useTranslation()
   const user = props.user
   const level = deviationLevel(user)
-  const alerts = openAlertTotal(props.openAlerts)
+  const alerts = openWarnAlertTotal(props.openAlerts)
+  const infoAlerts = openAlertTotal(props.openAlerts) - alerts
+  const activity = user.activity
   const newFamilies = new Set(user.new_families ?? [])
   const highlightRow = level === 'high' || (props.openAlerts?.critical ?? 0) > 0
 
@@ -255,8 +270,8 @@ function UserRow(props: UserRowProps) {
           <>
             <div>{formatQuota(user.usual_day)}</div>
             <div className='text-muted-foreground text-[11px]'>
-              {t('At this time {{value}}', {
-                value: formatQuota(user.usual_so_far),
+              {t('At this time, max {{value}}', {
+                value: formatQuota(user.usual_max_so_far),
               })}
             </div>
           </>
@@ -266,20 +281,50 @@ function UserRow(props: UserRowProps) {
           </span>
         )}
       </TableCell>
-      <TableCell>
+      <TableCell className='text-right'>
         <span
           className={cn(
-            'inline-block rounded-full px-2 text-xs leading-5 font-semibold tabular-nums',
+            'inline-block rounded-full px-2 text-xs leading-5 tabular-nums',
+            level !== 'none' && 'font-semibold',
             DEVIATION_CLASSES[level]
           )}
+          title={t(
+            'Today so far minus the highest usual {{dayType}} at this time',
+            { dayType: t(MONITOR_DAY_TYPE_LABEL_KEYS[user.day_type]) }
+          )}
         >
-          {user.baseline_ready && user.deviation > 0
-            ? formatDeviation(user.deviation)
-            : '—'}
+          {user.excess_over_max > 0
+            ? `+${formatQuota(user.excess_over_max)}`
+            : t('Within usual range')}
         </span>
       </TableCell>
+      <TableCell className='text-right whitespace-nowrap tabular-nums'>
+        {activity && activity.peak_rpm > 0 ? (
+          <>
+            <div
+              className={cn(
+                activity.rpm_spike && 'text-destructive font-semibold'
+              )}
+            >
+              {formatRPM(activity.peak_rpm)}
+            </div>
+            <div className='text-muted-foreground text-[11px]'>
+              {activity.baseline_ready
+                ? `${t('Usual')} ${formatRPM(activity.baseline_rpm)}`
+                : t('Not enough history')}
+            </div>
+            {activity.distill_like && (
+              <Badge variant='warning' className='mt-0.5'>
+                {t('Distillation-like')}
+              </Badge>
+            )}
+          </>
+        ) : (
+          <span className='text-muted-foreground'>—</span>
+        )}
+      </TableCell>
       <TableCell>
-        <div className='flex flex-wrap gap-1'>
+        <div className='flex max-w-44 flex-wrap gap-1'>
           {(user.today_families ?? []).map((f) => (
             <FamilyChip
               key={f.name}
@@ -291,7 +336,7 @@ function UserRow(props: UserRowProps) {
         </div>
       </TableCell>
       <TableCell>
-        <div className='flex flex-wrap gap-1'>
+        <div className='flex max-w-44 flex-wrap gap-1'>
           {(user.usual_families ?? []).map((f) => (
             <FamilyChip key={f.name} name={f.name} share={f.share} />
           ))}
@@ -304,6 +349,11 @@ function UserRow(props: UserRowProps) {
           !(props.openAlerts?.critical ?? 0) && alerts > 0 && 'text-warning',
           alerts === 0 && 'text-muted-foreground font-normal'
         )}
+        title={
+          infoAlerts > 0
+            ? t('{{count}} info alerts not counted', { count: infoAlerts })
+            : undefined
+        }
       >
         {alerts}
       </TableCell>

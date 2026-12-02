@@ -33,7 +33,8 @@ func (f *fakeTelegram) messages() []string {
 	return append([]string(nil), f.sent...)
 }
 
-// 端到端：读 quota_data → 检测 → 落库去重 → 推送。首轮静默，之后新异常推一次、重复不推。
+// 端到端：读 quota_data → 检测 → 落库去重 → 推送。首轮静默；之后只有「用量异常 + 换人迹象」才推，
+// 老客户用老 Key 多花只记 info 不推；重复不推。
 func TestUsageAnomalyMonitorPersistsAndNotifiesOnce(t *testing.T) {
 	truncate(t)
 	require.NoError(t, model.DB.AutoMigrate(&model.QuotaData{}, &model.UsageAnomalyEvent{}))
@@ -70,7 +71,7 @@ func TestUsageAnomalyMonitorPersistsAndNotifiesOnce(t *testing.T) {
 
 	// 首轮（表为空）：上线前已经发生的异常只落库不推送
 	m := &usageAnomalyMonitor{cfg: cfg}
-	yesterdayAttack := model.QuotaData{UserID: 6, Username: "other", ModelName: "claude-haiku-4-5", TokenID: 61, CreatedAt: day.Add(2 * time.Hour).Unix(), Quota: 200 * 500000, Count: 10}
+	yesterdayAttack := model.QuotaData{UserID: 6, Username: "other", ModelName: "claude-haiku-4-5", TokenID: 60, CreatedAt: day.Add(2 * time.Hour).Unix(), Quota: 200 * 500000, Count: 10}
 	require.NoError(t, model.DB.Create(&yesterdayAttack).Error)
 	require.NoError(t, m.run(day.Add(2*time.Hour+30*time.Minute)))
 	assert.Empty(t, fake.messages())
@@ -78,19 +79,23 @@ func TestUsageAnomalyMonitorPersistsAndNotifiesOnce(t *testing.T) {
 	require.NoError(t, err)
 	require.Positive(t, n)
 
-	// 凌晨被盗：新 Key 大量调平时不用的 sonnet
+	// 凌晨：victim 被人用新 Key 刷了 $3600；other 用自己的老 Key 多花了 $3600（中转站的正常业务）
 	for h := 3; h <= 5; h++ {
+		at := day.Add(time.Duration(h) * time.Hour).Unix()
 		require.NoError(t, model.DB.Create(&model.QuotaData{UserID: 5, Username: "victim", ModelName: "claude-sonnet-4-6", TokenID: 99,
-			CreatedAt: day.Add(time.Duration(h) * time.Hour).Unix(), Quota: 40 * 500000, Count: 50}).Error)
+			CreatedAt: at, Quota: 1200 * 500000, Count: 50}).Error)
+		require.NoError(t, model.DB.Create(&model.QuotaData{UserID: 6, Username: "other", ModelName: "claude-sonnet-4-6", TokenID: 60,
+			CreatedAt: at, Quota: 1200 * 500000, Count: 50}).Error)
 	}
 	now := day.Add(5*time.Hour + 30*time.Minute)
 	require.NoError(t, m.run(now))
 	msgs := fake.messages()
-	require.Len(t, msgs, 1, "同一用户同一轮只推一条")
+	require.Len(t, msgs, 1, "只推 victim 一条")
 	joined := strings.Join(msgs, "\n")
 	assert.Contains(t, joined, "victim")
-	assert.Contains(t, joined, "模型结构突变")
-	assert.Contains(t, joined, "claude-sonnet-4-6")
+	assert.NotContains(t, joined, "other")
+	assert.Contains(t, joined, "疑似盗用")
+	assert.Contains(t, joined, "基线期没用过的 Key")
 	assert.Contains(t, joined, "@owner")
 	assert.NotContains(t, joined, "test-token")
 
@@ -101,4 +106,8 @@ func TestUsageAnomalyMonitorPersistsAndNotifiesOnce(t *testing.T) {
 	var sent int64
 	require.NoError(t, model.DB.Model(&model.UsageAnomalyEvent{}).Where("user_id = ? AND notify_status = ?", 5, model.UsageAnomalyNotifySent).Count(&sent).Error)
 	assert.Positive(t, sent)
+	var otherSpike model.UsageAnomalyEvent
+	require.NoError(t, model.DB.Where("user_id = ? AND rule = ?", 6, "daily_spike").First(&otherSpike).Error)
+	assert.Equal(t, "info", otherSpike.Severity)
+	assert.Equal(t, model.UsageAnomalyNotifySkipped, otherSpike.NotifyStatus)
 }

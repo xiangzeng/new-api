@@ -24,6 +24,7 @@ import {
   deviationLevel,
   evidenceEntries,
   evidenceLists,
+  evidenceNotes,
   filterMonitorUsers,
   parseEvidence,
 } from '../usage-monitor'
@@ -42,8 +43,9 @@ function user(overrides: Partial<MonitorUserSummary>): MonitorUserSummary {
     usual_day: 0,
     usual_day_max: 0,
     usual_so_far: 0,
-    deviation: 1,
-    deviating: false,
+    usual_max_so_far: 0,
+    excess_over_max: 0,
+    deviation_level: 'none',
     today_families: [],
     usual_families: [],
     new_families: [],
@@ -51,43 +53,53 @@ function user(overrides: Partial<MonitorUserSummary>): MonitorUserSummary {
   }
 }
 
+const quietActivity = {
+  baseline_ready: true,
+  peak_rpm: 5,
+  peak_at: 0,
+  baseline_rpm: 5,
+  rpm_spike: false,
+  baseline_streamless: 0.1,
+  baseline_avg_prompt: 80000,
+  distill_like: false,
+}
+
 describe('deviationLevel', () => {
-  test('flagged deviation is high', () => {
-    assert.equal(
-      deviationLevel(user({ deviation: 4.8, deviating: true })),
-      'high'
-    )
-  })
-
-  test('large ratio below the flag threshold is elevated', () => {
-    assert.equal(deviationLevel(user({ deviation: 1.6 })), 'elevated')
-  })
-
-  test('without a baseline the ratio is ignored', () => {
-    assert.equal(
-      deviationLevel(user({ baseline_ready: false, deviation: 9 })),
-      'none'
-    )
+  test('uses the level computed by the backend', () => {
+    assert.equal(deviationLevel(user({ deviation_level: 'high' })), 'high')
+    assert.equal(deviationLevel(user({ deviation_level: 'notice' })), 'notice')
+    assert.equal(deviationLevel(user({})), 'none')
   })
 })
 
 describe('filterMonitorUsers', () => {
   const users = [
-    user({ user_id: 1, username: 'steady' }),
-    user({ user_id: 2, username: 'victim', deviating: true }),
-    user({ user_id: 3, username: 'shifted', new_families: ['claude-sonnet'] }),
+    user({ user_id: 1, username: 'steady', activity: quietActivity }),
+    user({ user_id: 2, username: 'spender', deviation_level: 'notice' }),
+    user({
+      user_id: 3,
+      username: 'flood',
+      activity: { ...quietActivity, peak_rpm: 300, rpm_spike: true },
+    }),
     user({ user_id: 4, username: 'alerted' }),
+    // A model-mix change and info-only alerts alone are not enough
+    user({ user_id: 5, username: 'shifted', new_families: ['claude-sonnet'] }),
+    user({
+      user_id: 6,
+      username: 'distill',
+      activity: { ...quietActivity, distill_like: true },
+    }),
   ]
-  const openAlerts = { '4': { warn: 1 } }
+  const openAlerts = { '4': { warn: 1 }, '5': { info: 3 } }
 
-  test('flagged-only keeps deviating, new-family and alerted users', () => {
+  test('attention-only keeps deviation, request-rhythm and warning users', () => {
     const result = filterMonitorUsers(users, openAlerts, {
       flaggedOnly: true,
       keyword: '',
     })
     assert.deepEqual(
       result.map((u) => u.user_id),
-      [2, 3, 4]
+      [2, 3, 4, 6]
     )
   })
 
@@ -150,5 +162,27 @@ describe('evidence formatting', () => {
         items: [{ label: '#3521', usd: 103, share: undefined }],
       },
     ])
+  })
+
+  test('takeover evidence lists what was unusual and the identity signals', () => {
+    const notes = evidenceNotes(
+      parseEvidence(
+        '{"volume_findings":["RPM 46, 5.5x usual"],"identity_signals":[{"kind":"new_token","summary":"new key #3306"},{"kind":"x"}],"rpm_ratio":5.46,"baseline_streamless":0.01}'
+      )
+    )
+    assert.deepEqual(notes, [
+      { key: 'volume_findings', items: ['RPM 46, 5.5x usual'] },
+      { key: 'identity_signals', items: ['new key #3306'] },
+    ])
+    const entries = evidenceEntries(
+      parseEvidence('{"rpm_ratio":5.46,"baseline_streamless":0.01}')
+    )
+    assert.deepEqual(
+      entries.map((e) => [e.key, e.value]),
+      [
+        ['rpm_ratio', '5.5×'],
+        ['baseline_streamless', '1%'],
+      ]
+    )
   })
 })

@@ -296,6 +296,28 @@ export interface MonitorShareEntry {
   share: number
 }
 
+/** none; notice = above own max by the notice amount; high = by the alert amount. */
+export type MonitorDeviationLevel = 'none' | 'notice' | 'high'
+
+/** Today's request rhythm against the user's own last 14 days. */
+export interface MonitorActivity {
+  baseline_ready: boolean
+  /** Highest 30-minute average RPM today. */
+  peak_rpm: number
+  peak_at: number
+  /** p99 of the user's usual 30-minute RPM. */
+  baseline_rpm: number
+  rpm_spike: boolean
+  baseline_streamless: number
+  baseline_avg_prompt: number
+  distill_like: boolean
+  distill_at?: number
+  distill_rpm?: number
+  distill_streamless?: number
+  distill_avg_prompt?: number
+  distill_windows?: number
+}
+
 export interface MonitorUserSummary {
   user_id: number
   username: string
@@ -309,8 +331,12 @@ export interface MonitorUserSummary {
   usual_day: number
   usual_day_max: number
   usual_so_far: number
-  deviation: number
-  deviating: boolean
+  /** Highest same-type day up to the same time: the user's own normal ceiling. */
+  usual_max_so_far: number
+  /** Today minus usual_max_so_far (today's total when there is no baseline). */
+  excess_over_max: number
+  deviation_level: MonitorDeviationLevel
+  activity?: MonitorActivity | null
   today_families: MonitorShareEntry[] | null
   usual_families: MonitorShareEntry[] | null
   new_families: string[] | null
@@ -373,9 +399,12 @@ export interface AnomalyEventPage {
   items: AnomalyEvent[] | null
 }
 
+export type AnomalySeverityFilter = AnomalySeverity | '' | 'warn_up'
+
 export interface AnomalyEventQuery {
   status: AnomalyStatusFilter
-  severity?: AnomalySeverity | ''
+  /** '' = all levels, 'warn_up' = warning and critical. */
+  severity?: AnomalySeverityFilter
   rule?: string
   keyword?: string
   user_id?: number

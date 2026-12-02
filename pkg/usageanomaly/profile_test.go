@@ -8,6 +8,7 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+// 偏离按「比自己平时同一时刻的最高多出多少美元」分级，倍数再大、金额小也不标。
 func TestBuildOverviewDeviationAndNewFamily(t *testing.T) {
 	cfg := DefaultConfig()
 	now := time.Date(2026, 11, 10, 14, 30, 0, 0, cfg.Location) // 周二
@@ -19,36 +20,40 @@ func TestBuildOverviewDeviationAndNewFamily(t *testing.T) {
 		hour := time.Date(2026, 11, 10, h, 0, 0, 0, cfg.Location).Unix()
 		rows = append(rows, Usage{UserID: 1, Model: "claude-opus-4-6", TokenID: 11, Hour: hour, Quota: 5 * usd})
 		if h >= 12 {
-			rows = append(rows, Usage{UserID: 2, Model: "claude-sonnet-4-6", TokenID: 21, Hour: hour, Quota: 40 * usd})
+			rows = append(rows, Usage{UserID: 2, Model: "claude-sonnet-4-6", TokenID: 21, Hour: hour, Quota: 1500 * usd})
 		}
 	}
 	users := map[int]User{1: {ID: 1, Username: "steady"}, 2: {ID: 2, Username: "victim"}}
 
-	ov := BuildOverview(now, cfg, users, rows, map[int]bool{4: true})
+	activity := map[int]ActivitySummary{1: {BaselineReady: true, PeakRPM: 30, BaselineRPM: 5, RPMSpike: true}}
+	ov := BuildOverview(now, cfg, users, rows, map[int]bool{4: true}, activity)
 
 	require.Len(t, ov.Users, 3)
 	assert.Equal(t, []int{2, 1, 4}, []int{ov.Users[0].UserID, ov.Users[1].UserID, ov.Users[2].UserID})
 	assert.Equal(t, "weekday", ov.DayType)
-	assert.Equal(t, 145*usd, ov.TodayTotal)
+	assert.Equal(t, 4525*usd, ov.TodayTotal)
 	assert.Equal(t, 50*usd, ov.UsualSoFarTotal)
 	assert.Equal(t, 2, ov.ActiveToday)
-	assert.Equal(t, 1, ov.DeviatingUsers)
+	assert.Equal(t, 2, ov.DeviatingUsers) // victim 多花 + steady RPM 暴涨
 
 	victim := ov.Users[0]
 	assert.Equal(t, "victim", victim.Username)
-	assert.Equal(t, 120*usd, victim.Today)
+	assert.Equal(t, 4500*usd, victim.Today)
 	assert.Equal(t, 25*usd, victim.UsualSoFar)
+	assert.Equal(t, 25*usd, victim.UsualMaxSoFar)
 	assert.Equal(t, 40*usd, victim.UsualDay)
-	assert.InDelta(t, 4.8, victim.Deviation, 0.001)
-	assert.True(t, victim.Deviating)
+	assert.Equal(t, 4475*usd, victim.ExcessOverMax)
+	assert.Equal(t, "high", victim.DeviationLevel)
+	assert.Nil(t, victim.Activity)
 	assert.Equal(t, []string{"claude-sonnet"}, victim.NewFamilies)
 	require.Len(t, victim.Last7, 7)
 	assert.Equal(t, "2026-11-10", victim.Last7[6].Date)
-	assert.Equal(t, 120*usd, victim.Last7[6].Quota)
+	assert.Equal(t, 4500*usd, victim.Last7[6].Quota)
 
 	steady := ov.Users[1]
-	assert.InDelta(t, 1.0, steady.Deviation, 0.001)
-	assert.False(t, steady.Deviating)
+	assert.Equal(t, "none", steady.DeviationLevel)
+	require.NotNil(t, steady.Activity)
+	assert.True(t, steady.Activity.RPMSpike)
 	assert.Empty(t, steady.NewFamilies)
 
 	placeholder := ov.Users[2]
@@ -77,7 +82,7 @@ func TestBuildProfileHabits(t *testing.T) {
 		rows = append(rows, Usage{UserID: 9, Model: "claude-sonnet-4-6", TokenID: 99, Hour: today.Add(time.Duration(h) * time.Hour).Unix(), Quota: 30 * usd})
 	}
 
-	p := BuildProfile(now, cfg, User{ID: 9, Username: "u9"}, rows)
+	p := BuildProfile(now, cfg, User{ID: 9, Username: "u9"}, rows, nil)
 
 	require.Len(t, p.Weekdays, 7)
 	assert.Equal(t, 40*usd, p.Weekdays[0].Median) // 周一
@@ -107,5 +112,21 @@ func TestBuildProfileHabits(t *testing.T) {
 	require.Len(t, p.Tokens, 2)
 	assert.Equal(t, TokenUsage{TokenID: 99, TodayQuota: 90 * usd, New: true}, p.Tokens[0])
 	assert.False(t, p.Tokens[1].New)
-	assert.True(t, p.Summary.Deviating)
+	// 平时这个时刻还没开始用，今天凌晨花了 $90：多出的金额小，不算偏离
+	assert.Equal(t, 90*usd, p.Summary.ExcessOverMax)
+	assert.Equal(t, "none", p.Summary.DeviationLevel)
+}
+
+// 两档之间（多出 $1000–3000）标黄。
+func TestBuildOverviewNoticeLevel(t *testing.T) {
+	cfg := DefaultConfig()
+	now := time.Date(2026, 11, 10, 14, 30, 0, 0, cfg.Location)
+	rows := steadyHistory(t, cfg, 1, "claude-opus-4-6", 11, 5, now)
+	for h := 12; h <= 14; h++ {
+		rows = append(rows, Usage{UserID: 1, Model: "claude-opus-4-6", TokenID: 11, Hour: time.Date(2026, 11, 10, h, 0, 0, 0, cfg.Location).Unix(), Quota: 500 * usd})
+	}
+	ov := BuildOverview(now, cfg, nil, rows, nil, nil)
+	require.Len(t, ov.Users, 1)
+	assert.Equal(t, (1500-25)*usd, ov.Users[0].ExcessOverMax)
+	assert.Equal(t, "notice", ov.Users[0].DeviationLevel)
 }

@@ -107,6 +107,11 @@ func TestUsageAnomalyEventListStatsAndHandle(t *testing.T) {
 	assert.Equal(t, int64(1), total)
 	assert.Equal(t, "a", list[0].DedupeKey)
 
+	// 看板默认「警告及以上」：多个级别逗号分隔
+	_, total, err = ListUsageAnomalyEvents(UsageAnomalyEventQuery{Status: UsageAnomalyStatusOpen, Severity: "critical,warn"}, 0, 10)
+	require.NoError(t, err)
+	assert.Equal(t, int64(3), total)
+
 	handled, err := HandleUsageAnomalyEvent(events[1].Id, UsageAnomalyStatusFalsePositive, "root", "客户本人", 1_790_000_100)
 	require.NoError(t, err)
 	assert.Equal(t, UsageAnomalyStatusFalsePositive, handled.Status)
@@ -158,4 +163,36 @@ func TestLoadUserUsageAndTokenInfoForAnomaly(t *testing.T) {
 	info, err := LoadTokenInfoForAnomaly([]int{token.Id})
 	require.NoError(t, err)
 	assert.Equal(t, UsageAnomalyTokenInfo{Name: "main", CreatedTime: 123, Deleted: true}, info[token.Id])
+}
+
+// 消费日志按用户 / 10 分钟分桶：请求数、流式数、输入 token；其他类型的日志和窗口外的不算。
+func TestLoadActivityForAnomaly(t *testing.T) {
+	truncateTables(t)
+	base := int64(1_790_000_400) // 600 的整数倍
+	logs := []Log{
+		{UserId: 1, Type: LogTypeConsume, CreatedAt: base + 10, IsStream: true, PromptTokens: 100},
+		{UserId: 1, Type: LogTypeConsume, CreatedAt: base + 599, IsStream: false, PromptTokens: 300},
+		{UserId: 1, Type: LogTypeConsume, CreatedAt: base + 600, IsStream: false, PromptTokens: 50},
+		{UserId: 2, Type: LogTypeConsume, CreatedAt: base + 20, IsStream: true, PromptTokens: 7},
+		{UserId: 1, Type: LogTypeLogin, CreatedAt: base + 30},
+		{UserId: 1, Type: LogTypeConsume, CreatedAt: base + 1200, PromptTokens: 999},
+	}
+	require.NoError(t, LOG_DB.Create(&logs).Error)
+
+	rows, err := LoadActivityForAnomaly(base, base+1200, 0)
+	require.NoError(t, err)
+	got := map[[2]int64][3]int64{}
+	for _, r := range rows {
+		got[[2]int64{int64(r.UserID), r.Bucket}] = [3]int64{r.Count, r.Stream, r.PromptTokens}
+	}
+	assert.Equal(t, map[[2]int64][3]int64{
+		{1, base}:       {2, 1, 400},
+		{1, base + 600}: {1, 0, 50},
+		{2, base}:       {1, 1, 7},
+	}, got)
+
+	only, err := LoadActivityForAnomaly(base, base+1200, 2)
+	require.NoError(t, err)
+	require.Len(t, only, 1)
+	assert.Equal(t, 2, only[0].UserID)
 }

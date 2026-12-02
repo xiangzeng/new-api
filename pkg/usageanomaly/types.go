@@ -16,6 +16,27 @@ type Usage struct {
 	Count   int64
 }
 
+// ActivityBucketSeconds 请求活动按 10 分钟分桶。
+const ActivityBucketSeconds = 600
+
+// Activity 一个用户在一个 10 分钟桶里的请求情况（来自消费日志），用来算 RPM 和请求特征。
+type Activity struct {
+	UserID       int
+	Bucket       int64 // 桶起点 Unix 秒，ActivityBucketSeconds 的整数倍
+	Count        int64
+	Stream       int64 // 其中流式请求数
+	PromptTokens int64
+}
+
+// IdentitySignal 「换了人在用」的迹象：账号从没见过的 IP 登录、管理员改过账号或给它加钱、
+// 新 IP 登录后查看 Key、新令牌成为主力、新号 / 沉睡号开始消耗。
+type IdentitySignal struct {
+	UserID  int
+	Kind    string
+	At      int64
+	Summary string
+}
+
 // User 用户元信息。
 type User struct {
 	ID        int
@@ -56,6 +77,10 @@ const (
 	RuleAdminOp     Rule = "admin_op"
 	RuleNewIPLogin  Rule = "new_ip_login"
 	RuleKeyView     Rule = "key_view_after_new_ip"
+	RuleRPMSpike    Rule = "rpm_spike"
+	RuleDistillLike Rule = "distill_like"
+	// RuleTakeover 用量异常（多花 / RPM 暴涨）与换人迹象同时出现，疑似账号或 Key 被盗用。
+	RuleTakeover Rule = "takeover"
 )
 
 // Finding 一条异常发现。
@@ -75,53 +100,61 @@ type Finding struct {
 }
 
 // Config 检测阈值。金额阈值以美元计，内部按 QuotaPerUSD 换算。
+//
+// 本站客户多是二次分发的中转站，用量大起大落、偶尔跑蒸馏都是他们的正常业务，单看用量会天天误报。
+// 所以用量异常（多花 / RPM 暴涨 / 像蒸馏）单独出现只记 info 在看板上看；
+// 和「换人迹象」同时出现才升 critical 推送。阈值按 2026-10～12 生产数据回放定。
 type Config struct {
 	Location    *time.Location
 	QuotaPerUSD float64
 
 	BaselineDays          int // 用量基线天数（不含今天）
 	ModelBaselineDays     int // 模型占比基线天数
-	RecentHours           int // 近期窗口小时数（含当前未满的小时）
+	RecentHours           int // 模型突变看的近期窗口小时数（含当前未满的小时）
 	MinBaselineActiveDays int // 基线期内有消耗的天数低于此值视为冷启动
 
-	DailySigmaK        float64 // 当日累计 > 基线全天中位数 + K × 稳健标准差
-	DailyMinRatio      float64 // 且 ≥ 中位数 × 该倍数
-	DailyAboveMaxRatio float64 // 且 > 基线期同时刻最大值 × 该倍数
-	DailyMinExcessUSD  float64 // 且超出中位数的金额 ≥ 该值
+	// 多花：今天截至此刻，比自己平时同类日同一时刻的最高值还多出该金额。
+	// 平时就忽高忽低的人，最高值自然高，正常波动不会触发。
+	VolumeMinExcessUSD float64
 
-	WindowRatioVsMax   float64 // 近期窗口 > 基线同时段窗口最大值 × 该倍数
-	WindowMinExcessUSD float64 // 且超出基线同时段中位数的金额 ≥ 该值
+	// RPM 暴涨：今天任意连续 RPMWindowBuckets 个 10 分钟的请求数，
+	// ≥ 平时（近 ActivityBaselineDays 天）同样长度窗口请求数的 RPMBaselinePercentile 分位 × RPMSpikeRatio，
+	// 且平均 RPM ≥ RPMSpikeMin。用分位数而不是最高值，平时偶尔一两分钟的尖刺不会把基线抬高。
+	ActivityBaselineDays  int
+	RPMWindowBuckets      int
+	RPMBaselinePercentile float64
+	RPMSpikeRatio         float64
+	RPMSpikeMin           float64
+
+	// 像蒸馏：某个 30 分钟窗口平均 RPM ≥ DistillMinRPM，非流式占比 ≥ DistillStreamlessShare
+	// （平时 ≤ DistillBaselineStreamlessMax），且平均每次输入 ≤ 平时的 DistillPromptRatio。
+	DistillMinRPM                float64
+	DistillStreamlessShare       float64
+	DistillBaselineStreamlessMax float64
+	DistillPromptRatio           float64
 
 	RareModelShare   float64 // 基线占比低于此值的模型系列视为「不常用」
 	ModelShiftShare  float64 // 近期窗口花在不常用模型上的比例 ≥ 该值
 	ModelShiftMinUSD float64 // 且不常用模型的金额 ≥ 该值
 	ModelBaselineMin float64 // 模型基线总额低于该值（美元）时不判模型突变
-	// 主导系列在全站模型基线里占比低于此值视为新上线的系列，降为 info
-	GlobalNewModelShare float64
 
-	TokenShiftShare  float64 // 近期窗口花在基线期没用过的令牌上的比例 ≥ 该值
+	TokenShiftShare  float64 // 今天花在基线期没用过的令牌上的比例 ≥ 该值
 	TokenShiftMinUSD float64 // 且金额 ≥ 该值
 
-	ColdStartWarnUSD     float64 // 冷启动用户当日消耗 ≥ 该值报 warn
-	ColdStartCriticalUSD float64 // ≥ 该值报 critical
+	ColdStartMinUSD float64 // 冷启动（新号 / 沉睡号）当日消耗 ≥ 该值算换人迹象
 
-	// 纯用量突增：≥ 基线最高值 × 该倍数且超出 ≥ CriticalMinUSD 才升 critical。
-	// 本站客户多是二次分发的中转站，单看用量大起大落很正常，critical 主要留给多信号叠加和新号大额。
-	CriticalMultiplier float64
-	CriticalMinUSD     float64
+	// 换人迹象往前看多久：这段时间内有新 IP 登录、管理员改过账号等，再遇上用量异常就升 critical。
+	IdentityWindowS int64
 
-	// 看板「偏离」：今天截至此刻 ≥ 平时同一时刻 × DeviationRatio，且多出 ≥ DeviationMinUSD。
-	// 平时同一时刻不足 DeviationFloorUSD 时按它算，免得小号几块钱就显示几十倍。
-	DeviationRatio    float64
-	DeviationMinUSD   float64
-	DeviationFloorUSD float64
+	// 看板「偏离」标黄的门槛：比自己平时同一时刻最高多出该金额；标红用 VolumeMinExcessUSD。
+	DeviationNoticeUSD float64
 
 	// 审计类
 	KeyViewAfterLoginS  int64 // 新 IP 登录后多少秒内查看完整 Key 视为可疑
 	TargetUpdateWindowS int64 // 管理员改过某用户资料后多少秒内该用户新 IP 登录升为 critical
 }
 
-// DefaultConfig 默认阈值（2026-12 按生产 07-15 起数据回放调定）。
+// DefaultConfig 默认阈值（2026-12 按生产 10-05～12-02 数据回放调定）。
 func DefaultConfig() Config {
 	loc, err := time.LoadLocation("Asia/Shanghai")
 	if err != nil {
@@ -136,32 +169,32 @@ func DefaultConfig() Config {
 		RecentHours:           3,
 		MinBaselineActiveDays: 5,
 
-		DailySigmaK:        4,
-		DailyMinRatio:      3,
-		DailyAboveMaxRatio: 1.5,
-		DailyMinExcessUSD:  50,
+		VolumeMinExcessUSD: 3000,
 
-		WindowRatioVsMax:   2,
-		WindowMinExcessUSD: 30,
+		ActivityBaselineDays:  14,
+		RPMWindowBuckets:      3,
+		RPMBaselinePercentile: 0.99,
+		RPMSpikeRatio:         3,
+		RPMSpikeMin:           20,
 
-		RareModelShare:      0.05,
-		ModelShiftShare:     0.7,
-		ModelShiftMinUSD:    20,
-		ModelBaselineMin:    20,
-		GlobalNewModelShare: 0.01,
+		DistillMinRPM:                10,
+		DistillStreamlessShare:       0.8,
+		DistillBaselineStreamlessMax: 0.5,
+		DistillPromptRatio:           1.0 / 3,
+
+		RareModelShare:   0.05,
+		ModelShiftShare:  0.7,
+		ModelShiftMinUSD: 20,
+		ModelBaselineMin: 20,
 
 		TokenShiftShare:  0.3,
 		TokenShiftMinUSD: 30,
 
-		ColdStartWarnUSD:     50,
-		ColdStartCriticalUSD: 200,
+		ColdStartMinUSD: 50,
 
-		CriticalMultiplier: 5,
-		CriticalMinUSD:     200,
+		IdentityWindowS: 72 * 3600,
 
-		DeviationRatio:    2,
-		DeviationMinUSD:   20,
-		DeviationFloorUSD: 5,
+		DeviationNoticeUSD: 1000,
 
 		KeyViewAfterLoginS:  2 * 3600,
 		TargetUpdateWindowS: 24 * 3600,

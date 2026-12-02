@@ -28,19 +28,23 @@ type UserSummary struct {
 	Username      string       `json:"username"`
 	Role          int          `json:"role"`
 	CreatedAt     int64        `json:"created_at"`
-	ActiveDays    int          `json:"active_days"`    // 基线期内有消耗的天数
-	BaselineReady bool         `json:"baseline_ready"` // 活跃天数够，偏离才有意义
-	DayType       string       `json:"day_type"`       // weekday / weekend / all：拿来比的是哪类日子
-	Last7         []DailyQuota `json:"last7"`          // 6 天前 → 今天
-	Today         int64        `json:"today"`          // 今天截至此刻
-	UsualDay      int64        `json:"usual_day"`      // 平时同类日一整天（中位）
-	UsualDayMax   int64        `json:"usual_day_max"`  // 平时同类日一整天（最高）
-	UsualSoFar    int64        `json:"usual_so_far"`   // 平时同类日截至同一时刻（中位）
-	Deviation     float64      `json:"deviation"`      // 今天 ÷ 平时同一时刻；基线不足为 0
-	Deviating     bool         `json:"deviating"`
-	TodayFamilies []ShareEntry `json:"today_families"`
-	UsualFamilies []ShareEntry `json:"usual_families"` // 近 ModelBaselineDays 天
-	NewFamilies   []string     `json:"new_families"`   // 今天有份量、平时几乎不用的系列
+	ActiveDays    int          `json:"active_days"`      // 基线期内有消耗的天数
+	BaselineReady bool         `json:"baseline_ready"`   // 活跃天数够，偏离才有意义
+	DayType       string       `json:"day_type"`         // weekday / weekend / all：拿来比的是哪类日子
+	Last7         []DailyQuota `json:"last7"`            // 6 天前 → 今天
+	Today         int64        `json:"today"`            // 今天截至此刻
+	UsualDay      int64        `json:"usual_day"`        // 平时同类日一整天（中位）
+	UsualDayMax   int64        `json:"usual_day_max"`    // 平时同类日一整天（最高）
+	UsualSoFar    int64        `json:"usual_so_far"`     // 平时同类日截至同一时刻（中位）
+	UsualMaxSoFar int64        `json:"usual_max_so_far"` // 平时同类日截至同一时刻（最高）：自己的正常波动上限
+	ExcessOverMax int64        `json:"excess_over_max"`  // 今天比 UsualMaxSoFar 多出多少，可为负
+	// DeviationLevel none / notice（多出 ≥ DeviationNoticeUSD）/ high（≥ VolumeMinExcessUSD）。
+	// 新号 / 沉睡号没有基线，按今天的总额判。
+	DeviationLevel string           `json:"deviation_level"`
+	Activity       *ActivitySummary `json:"activity,omitempty"`
+	TodayFamilies  []ShareEntry     `json:"today_families"`
+	UsualFamilies  []ShareEntry     `json:"usual_families"` // 近 ModelBaselineDays 天
+	NewFamilies    []string         `json:"new_families"`   // 今天有份量、平时几乎不用的系列
 }
 
 // Overview 用量监测主页的全站数据。
@@ -50,7 +54,7 @@ type Overview struct {
 	TodayTotal      int64         `json:"today_total"`
 	UsualSoFarTotal int64         `json:"usual_so_far_total"` // 全站平时同类日截至同一时刻（中位）
 	ActiveToday     int           `json:"active_today"`
-	DeviatingUsers  int           `json:"deviating_users"`
+	DeviatingUsers  int           `json:"deviating_users"` // 偏离标黄 / 标红或 RPM 暴涨的用户数
 	Users           []UserSummary `json:"users"`
 }
 
@@ -101,8 +105,8 @@ type Profile struct {
 }
 
 // BuildOverview 生成全站用户用量表。rows 需覆盖 [今天 0 点 - BaselineDays 天, now]，按令牌汇总与否都行。
-// include 里的用户即使近 7 天没消耗也列出来（比如有待处理预警）。
-func BuildOverview(now time.Time, cfg Config, users map[int]User, rows []Usage, include map[int]bool) Overview {
+// include 里的用户即使近 7 天没消耗也列出来（比如有待处理预警）。activity 是 SummarizeActivity 的结果，可为空。
+func BuildOverview(now time.Time, cfg Config, users map[int]User, rows []Usage, include map[int]bool, activity map[int]ActivitySummary) Overview {
 	tf := newTimeFrame(now, cfg)
 	stats, _ := collectStats(tf, rows)
 	site := newUserStats()
@@ -124,25 +128,28 @@ func BuildOverview(now time.Time, cfg Config, users map[int]User, rows []Usage, 
 		if !include[uid] && s.sum(last7Start, tf.recentEnd) <= 0 {
 			continue
 		}
-		out.Users = append(out.Users, summarize(cfg, tf, userOrPlaceholder(users, uid), s))
+		out.Users = append(out.Users, summarize(cfg, tf, userOrPlaceholder(users, uid), s, activityOf(activity, uid)))
 	}
 	for uid := range include {
 		if stats[uid] == nil {
-			out.Users = append(out.Users, summarize(cfg, tf, userOrPlaceholder(users, uid), newUserStats()))
+			out.Users = append(out.Users, summarize(cfg, tf, userOrPlaceholder(users, uid), newUserStats(), activityOf(activity, uid)))
 		}
 	}
 	for _, u := range out.Users {
 		if u.Today > 0 {
 			out.ActiveToday++
 		}
-		if u.Deviating {
+		if u.DeviationLevel != "none" || (u.Activity != nil && u.Activity.RPMSpike) {
 			out.DeviatingUsers++
 		}
 	}
 	sort.Slice(out.Users, func(i, j int) bool {
 		a, b := out.Users[i], out.Users[j]
-		if a.Deviation != b.Deviation {
-			return a.Deviation > b.Deviation
+		if ra, rb := deviationRank(a), deviationRank(b); ra != rb {
+			return ra > rb
+		}
+		if a.ExcessOverMax != b.ExcessOverMax {
+			return a.ExcessOverMax > b.ExcessOverMax
 		}
 		if a.Today != b.Today {
 			return a.Today > b.Today
@@ -152,15 +159,15 @@ func BuildOverview(now time.Time, cfg Config, users map[int]User, rows []Usage, 
 	return out
 }
 
-// BuildProfile 生成单个用户的使用习惯画像。rows 只需包含该用户，且要按令牌汇总。
-func BuildProfile(now time.Time, cfg Config, user User, rows []Usage) Profile {
+// BuildProfile 生成单个用户的使用习惯画像。rows 只需包含该用户，且要按令牌汇总；activity 可为 nil。
+func BuildProfile(now time.Time, cfg Config, user User, rows []Usage, activity *ActivitySummary) Profile {
 	tf := newTimeFrame(now, cfg)
 	stats, _ := collectStats(tf, rows)
 	s := stats[user.ID]
 	if s == nil {
 		s = newUserStats()
 	}
-	p := Profile{Summary: summarize(cfg, tf, user, s)}
+	p := Profile{Summary: summarize(cfg, tf, user, s, activity)}
 
 	// 每周哪几天：基线期里每个星期几各有 4 天左右，取中位和最高
 	byWeekday := map[int][]float64{}
@@ -234,9 +241,10 @@ func BuildProfile(now time.Time, cfg Config, user User, rows []Usage) Profile {
 	return p
 }
 
-func summarize(cfg Config, tf timeFrame, user User, s *userStats) UserSummary {
+func summarize(cfg Config, tf timeFrame, user User, s *userStats, activity *ActivitySummary) UserSummary {
 	days, dayType := usualDays(cfg, tf, s)
 	full := daySums(s, days, 86400)
+	soFar := daySums(s, days, tf.recentEnd-tf.todayStart)
 	u := UserSummary{
 		UserID:        user.ID,
 		Username:      user.Username,
@@ -248,19 +256,27 @@ func summarize(cfg Config, tf timeFrame, user User, s *userStats) UserSummary {
 		Today:         s.sum(tf.todayStart, tf.recentEnd),
 		UsualDay:      int64(median(full)),
 		UsualDayMax:   int64(maxOf(full)),
-		UsualSoFar:    int64(median(daySums(s, days, tf.recentEnd-tf.todayStart))),
+		UsualSoFar:    int64(median(soFar)),
+		UsualMaxSoFar: int64(maxOf(soFar)),
 		TodayFamilies: shares(s.modelToday, 3),
 		UsualFamilies: shares(s.modelBase, 3),
 		NewFamilies:   []string{},
+		Activity:      activity,
 	}
 	for d := 6; d >= 0; d-- {
 		start := tf.todayStart - int64(d)*86400
 		u.Last7 = append(u.Last7, dayQuota(cfg, s, start, tf.recentEnd))
 	}
-	if u.BaselineReady && u.Today > 0 {
-		expected := max(u.UsualSoFar, cfg.quota(cfg.DeviationFloorUSD))
-		u.Deviation = round2(float64(u.Today) / float64(expected))
-		u.Deviating = u.Deviation >= cfg.DeviationRatio && u.Today-u.UsualSoFar >= cfg.quota(cfg.DeviationMinUSD)
+	u.ExcessOverMax = u.Today - u.UsualMaxSoFar
+	if !u.BaselineReady {
+		u.ExcessOverMax = u.Today
+	}
+	u.DeviationLevel = "none"
+	switch {
+	case u.ExcessOverMax >= cfg.quota(cfg.VolumeMinExcessUSD):
+		u.DeviationLevel = "high"
+	case u.ExcessOverMax >= cfg.quota(cfg.DeviationNoticeUSD):
+		u.DeviationLevel = "notice"
 	}
 	for _, f := range compareFamilies(cfg, s) {
 		if f.New {
@@ -369,6 +385,21 @@ func shares(m map[string]int64, n int) []ShareEntry {
 		out = out[:n]
 	}
 	return out
+}
+
+func activityOf(activity map[int]ActivitySummary, uid int) *ActivitySummary {
+	if a, ok := activity[uid]; ok {
+		return &a
+	}
+	return nil
+}
+
+func deviationRank(u UserSummary) int {
+	rank := map[string]int{"high": 4, "notice": 2}[u.DeviationLevel]
+	if u.Activity != nil && u.Activity.RPMSpike {
+		rank++
+	}
+	return rank
 }
 
 func userOrPlaceholder(users map[int]User, uid int) User {

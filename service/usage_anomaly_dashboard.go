@@ -15,11 +15,14 @@ import (
 const usageAnomalyOverviewTTL = 60 // 秒
 
 var (
-	usageAnomalyDashboardCfg = usageanomaly.DefaultConfig()
+	usageAnomalyDashboardCfg = usageAnomalyConfig()
 
 	usageAnomalyOverviewMu       sync.Mutex
 	usageAnomalyOverviewCachedAt int64
 	usageAnomalyOverviewCached   usageanomaly.Overview
+	// 请求活动的基线（今天以前）每天只读一次
+	usageAnomalyActivityBaseDate string
+	usageAnomalyActivityBaseRows []usageanomaly.Activity
 )
 
 // ErrUsageAnomalyUserNotFound 画像对应的用户不存在。
@@ -40,11 +43,27 @@ func UsageAnomalyOverview(now time.Time, include map[int]bool) (usageanomaly.Ove
 	}
 
 	cfg := usageAnomalyDashboardCfg
-	start := UsageAnomalyTodayStart(now) - int64(cfg.BaselineDays)*86400
+	todayStart := UsageAnomalyTodayStart(now)
+	start := todayStart - int64(cfg.BaselineDays)*86400
 	rows, err := model.LoadUsageOverviewForAnomaly(start, now.Unix()+3600)
 	if err != nil {
 		return usageanomaly.Overview{}, fmt.Errorf("load usage: %w", err)
 	}
+	dateKey := now.In(cfg.Location).Format("20060102")
+	if usageAnomalyActivityBaseDate != dateKey {
+		base, err := model.LoadActivityForAnomaly(todayStart-int64(cfg.ActivityBaselineDays)*86400, todayStart, 0)
+		if err != nil {
+			return usageanomaly.Overview{}, fmt.Errorf("load baseline activity: %w", err)
+		}
+		usageAnomalyActivityBaseRows, usageAnomalyActivityBaseDate = base, dateKey
+	}
+	todayActivity, err := model.LoadActivityForAnomaly(todayStart, now.Unix()+usageanomaly.ActivityBucketSeconds, 0)
+	if err != nil {
+		return usageanomaly.Overview{}, fmt.Errorf("load today activity: %w", err)
+	}
+	activityRows := make([]usageanomaly.Activity, 0, len(usageAnomalyActivityBaseRows)+len(todayActivity))
+	activityRows = append(append(activityRows, usageAnomalyActivityBaseRows...), todayActivity...)
+	activity := usageanomaly.SummarizeActivity(cfg, todayStart, activityRows)
 	userIDs := map[int]bool{}
 	for _, r := range rows {
 		userIDs[r.UserID] = true
@@ -57,7 +76,7 @@ func UsageAnomalyOverview(now time.Time, include map[int]bool) (usageanomaly.Ove
 		return usageanomaly.Overview{}, fmt.Errorf("load users: %w", err)
 	}
 
-	overview := usageanomaly.BuildOverview(now, cfg, users, rows, include)
+	overview := usageanomaly.BuildOverview(now, cfg, users, rows, include, activity)
 	usageAnomalyOverviewCached, usageAnomalyOverviewCachedAt = overview, now.Unix()
 	return overview, nil
 }
@@ -79,12 +98,21 @@ func GetUsageAnomalyUserProfile(now time.Time, userId int) (UsageAnomalyUserProf
 	if !ok {
 		return UsageAnomalyUserProfile{}, ErrUsageAnomalyUserNotFound
 	}
-	start := UsageAnomalyTodayStart(now) - int64(cfg.BaselineDays)*86400
+	todayStart := UsageAnomalyTodayStart(now)
+	start := todayStart - int64(cfg.BaselineDays)*86400
 	rows, err := model.LoadUserUsageForAnomaly(userId, start, now.Unix()+3600)
 	if err != nil {
 		return UsageAnomalyUserProfile{}, fmt.Errorf("load usage: %w", err)
 	}
-	profile := usageanomaly.BuildProfile(now, cfg, user, rows)
+	activityRows, err := model.LoadActivityForAnomaly(todayStart-int64(cfg.ActivityBaselineDays)*86400, now.Unix()+usageanomaly.ActivityBucketSeconds, userId)
+	if err != nil {
+		return UsageAnomalyUserProfile{}, fmt.Errorf("load activity: %w", err)
+	}
+	var activity *usageanomaly.ActivitySummary
+	if a, ok := usageanomaly.SummarizeActivity(cfg, todayStart, activityRows)[userId]; ok {
+		activity = &a
+	}
+	profile := usageanomaly.BuildProfile(now, cfg, user, rows, activity)
 
 	tokenIDs := make([]int, 0, len(profile.Tokens))
 	for _, t := range profile.Tokens {

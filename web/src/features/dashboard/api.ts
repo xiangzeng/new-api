@@ -129,7 +129,10 @@ export async function getUsageMonitorEvents(query: AnomalyEventQuery) {
       params: {
         ...query,
         status: ANOMALY_STATUS_QUERY[query.status],
-        severity: query.severity || undefined,
+        severity:
+          query.severity === 'warn_up'
+            ? 'critical,warn'
+            : query.severity || undefined,
         rule: query.rule || undefined,
         keyword: query.keyword || undefined,
         user_id: query.user_id || undefined,

@@ -2,6 +2,8 @@ package model
 
 import (
 	"errors"
+	"fmt"
+	"strings"
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/pkg/usageanomaly"
@@ -135,6 +137,37 @@ func loadAnomalyUsage(start, end int64, userId int, byToken bool) ([]usageanomal
 	return out, nil
 }
 
+// LoadActivityForAnomaly 从消费日志读 [start, end) 内每个用户每 10 分钟的请求数、流式请求数与输入 token。
+// userId > 0 时只读该用户。分桶用整数取模，SQLite / MySQL / PostgreSQL（及 ClickHouse 日志库）通用。
+func LoadActivityForAnomaly(start, end int64, userId int) ([]usageanomaly.Activity, error) {
+	type row struct {
+		UserId       int
+		Bucket       int64
+		Count        int64
+		Stream       int64
+		PromptTokens int64
+	}
+	bucket := fmt.Sprintf("(created_at - created_at %% %d)", usageanomaly.ActivityBucketSeconds)
+	query := LOG_DB.Table("logs").
+		Select("user_id, "+bucket+" AS bucket, COUNT(*) AS count, "+
+			"SUM(CASE WHEN is_stream THEN 1 ELSE 0 END) AS stream, SUM(prompt_tokens) AS prompt_tokens").
+		Where("created_at >= ? AND created_at < ? AND type = ?", start, end, LogTypeConsume)
+	if userId > 0 {
+		query = query.Where("user_id = ?", userId)
+	}
+	var rows []row
+	if err := query.Group("user_id, " + bucket).Scan(&rows).Error; err != nil {
+		return nil, err
+	}
+	out := make([]usageanomaly.Activity, 0, len(rows))
+	for _, r := range rows {
+		out = append(out, usageanomaly.Activity{
+			UserID: r.UserId, Bucket: r.Bucket, Count: r.Count, Stream: r.Stream, PromptTokens: r.PromptTokens,
+		})
+	}
+	return out, nil
+}
+
 // LoadUsersForAnomaly 读用户名、角色、注册时间（含已删除用户，盗刷后删号也要能对上）。
 func LoadUsersForAnomaly(ids []int) (map[int]usageanomaly.User, error) {
 	out := map[int]usageanomaly.User{}
@@ -211,7 +244,7 @@ func LoadTokenInfoForAnomaly(ids []int) (map[int]UsageAnomalyTokenInfo, error) {
 // UsageAnomalyEventQuery 预警列表的筛选条件；Status < 0 表示全部状态。
 type UsageAnomalyEventQuery struct {
 	Status   int
-	Severity string
+	Severity string // 单个级别，或逗号分隔的多个
 	Rule     string
 	Keyword  string // 用户名模糊匹配
 	UserId   int
@@ -227,7 +260,8 @@ func ListUsageAnomalyEvents(q UsageAnomalyEventQuery, offset, limit int) ([]Usag
 		query = query.Where("status = ?", q.Status)
 	}
 	if q.Severity != "" {
-		query = query.Where("severity = ?", q.Severity)
+		// 可传多个级别，逗号分隔（看板默认只看 critical,warn）
+		query = query.Where("severity IN ?", strings.Split(q.Severity, ","))
 	}
 	if q.Rule != "" {
 		query = query.Where("rule = ?", q.Rule)

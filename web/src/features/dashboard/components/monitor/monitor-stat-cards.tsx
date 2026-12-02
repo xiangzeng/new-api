@@ -90,7 +90,7 @@ export function MonitorStatCards(props: MonitorStatCardsProps) {
           </span>
         </>
       ),
-      hint: t('Today so far vs. usual at this time'),
+      hint: t('Above own usual max, or RPM spike'),
     },
     {
       key: 'total',

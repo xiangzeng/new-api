@@ -34,6 +34,8 @@ import { getUsageMonitorProfile } from '@/features/dashboard/api'
 import {
   MONITOR_DAY_TYPE_LABEL_KEYS,
   USAGE_MONITOR_QUERY_KEY,
+  formatRPM,
+  formatShare,
   openAlertTotal,
 } from '@/features/dashboard/lib/usage-monitor'
 import type {
@@ -152,7 +154,8 @@ function ProfileBody(props: { data: MonitorProfileData }) {
   const baselineTotal = profile.daily
     .slice(0, baselineDays)
     .reduce((sum, d) => sum + d.quota, 0)
-  const todayHigh = summary.deviating
+  const todayHigh = summary.deviation_level === 'high'
+  const activity = summary.activity
 
   const stats = [
     {
@@ -167,7 +170,16 @@ function ProfileBody(props: { data: MonitorProfileData }) {
         dayType: t(MONITOR_DAY_TYPE_LABEL_KEYS[summary.day_type]),
       }),
       value: formatQuota(summary.usual_day),
-      sub: `${t('max')} ${formatQuota(summary.usual_day_max)}`,
+      sub: `${t('At this time, max')} ${formatQuota(summary.usual_max_so_far)}`,
+    },
+    {
+      key: 'rpm',
+      label: t('Peak RPM today (30 min)'),
+      value: activity ? formatRPM(activity.peak_rpm) : '—',
+      sub: activity
+        ? `${t('Usual')} ${formatRPM(activity.baseline_rpm)}`
+        : undefined,
+      className: activity?.rpm_spike ? 'text-destructive' : undefined,
     },
     {
       key: 'last7',
@@ -183,7 +195,7 @@ function ProfileBody(props: { data: MonitorProfileData }) {
 
   return (
     <>
-      <div className='grid grid-cols-2 gap-2 sm:grid-cols-4'>
+      <div className='grid grid-cols-2 gap-2 sm:grid-cols-5'>
         {stats.map((s) => (
           <div key={s.key} className='rounded-lg border px-3 py-2'>
             <div className='text-muted-foreground truncate text-[11px]'>
@@ -203,6 +215,21 @@ function ProfileBody(props: { data: MonitorProfileData }) {
           </div>
         ))}
       </div>
+
+      {activity?.distill_like && (
+        <div className='border-warning/40 bg-warning/10 rounded-lg border px-3 py-2 text-xs'>
+          {t(
+            'Distillation-like requests: {{rpm}} RPM, {{streamless}} non-streaming (usual {{usualStreamless}}), avg input {{prompt}} tokens (usual {{usualPrompt}})',
+            {
+              rpm: formatRPM(activity.distill_rpm ?? 0),
+              streamless: formatShare(activity.distill_streamless ?? 0),
+              usualStreamless: formatShare(activity.baseline_streamless),
+              prompt: Math.round(activity.distill_avg_prompt ?? 0),
+              usualPrompt: Math.round(activity.baseline_avg_prompt),
+            }
+          )}
+        </div>
+      )}
 
       <div className='grid gap-3 sm:grid-cols-2'>
         <WeekdayChart weekdays={profile.weekdays} />
