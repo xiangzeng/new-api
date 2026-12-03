@@ -313,6 +313,11 @@ func SetApiRouter(router *gin.Engine) {
 			tokenRoute.DELETE("/:id", controller.DeleteToken)
 			tokenRoute.POST("/batch", controller.DeleteTokenBatch)
 			tokenRoute.POST("/batch/keys", middleware.CriticalRateLimit(), middleware.DisableCache(), controller.GetTokenKeysBatch)
+			tokenRoute.GET("/quota-summary", controller.GetTokenQuotaSummary)
+			tokenRoute.POST("/batch/create", middleware.DisableCache(), controller.AddTokenBatch)
+			tokenRoute.POST("/batch/lookup", middleware.SearchRateLimit(), controller.LookupTokens)
+			tokenRoute.POST("/batch/status", controller.UpdateTokensStatusBatch)
+			tokenRoute.POST("/batch/quota", controller.AddTokensQuotaBatch)
 		}
 
 		usageRoute := apiRouter.Group("/usage")
@@ -391,10 +396,9 @@ func SetApiRouter(router *gin.Engine) {
 			invitationRoute.GET("/invitees", controller.GetInvitationInvitees)
 		}
 
-		logRoute.Use(middleware.CORS(), middleware.CriticalRateLimit())
-		{
-			logRoute.GET("/token", middleware.TokenAuthReadOnly(), controller.GetLogByKey)
-		}
+		// 买家凭 key 查调用记录（公开查询页会调用）：与 /api/usage/token 一样按令牌限流，
+		// 不再占用与登录共享的按 IP 关键限流桶
+		logRoute.GET("/token", middleware.CORS(), middleware.TokenAuthReadOnly(), middleware.TokenUsageRateLimit(), controller.GetLogByKey)
 		groupRoute := apiRouter.Group("/group")
 		groupRoute.Use(middleware.AdminAuth())
 		{

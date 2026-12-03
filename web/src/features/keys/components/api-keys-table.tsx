@@ -52,6 +52,7 @@ import {
   API_KEY_STATUSES,
   ERROR_MESSAGES,
 } from '../constants'
+import { getEffectiveKeyStatus } from '../lib/delivery'
 import type { ApiKey } from '../types'
 import {
   ApiKeyCell,
@@ -71,7 +72,7 @@ const API_KEYS_MOBILE_SKELETON_IDS = Array.from(
 )
 
 function isDisabledApiKeyRow(apiKey: ApiKey) {
-  return apiKey.status !== API_KEY_STATUS.ENABLED
+  return getEffectiveKeyStatus(apiKey) !== API_KEY_STATUS.ENABLED
 }
 
 function ApiKeysMobileSkeleton() {
@@ -133,7 +134,7 @@ function ApiKeysMobileList({
     <div className='divide-border overflow-hidden rounded-lg border'>
       {rows.map((row) => {
         const apiKey = row.original
-        const statusConfig = API_KEY_STATUSES[apiKey.status]
+        const statusConfig = API_KEY_STATUSES[getEffectiveKeyStatus(apiKey)]
         const total = apiKey.used_quota + apiKey.remain_quota
 
         return (

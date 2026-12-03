@@ -27,6 +27,7 @@ import {
   Copy,
   Link,
   Loader2,
+  ClipboardList,
 } from 'lucide-react'
 import { useCallback, useState } from 'react'
 import { useTranslation } from 'react-i18next'
@@ -55,6 +56,7 @@ import { copyToClipboard } from '@/lib/copy-to-clipboard'
 
 import { updateApiKeyStatus } from '../api'
 import { API_KEY_STATUS, ERROR_MESSAGES, SUCCESS_MESSAGES } from '../constants'
+import { buildDeliveryText } from '../lib/delivery'
 import { apiKeySchema } from '../types'
 import { useApiKeys } from './api-keys-provider'
 
@@ -88,6 +90,8 @@ export function DataTableRowActions<TData>({
     resolveRealKey,
     resolvedKeys,
     loadingKeys,
+    deliveryEndpoints,
+    keyQueryUrl,
   } = useApiKeys()
   const isEnabled = apiKey.status === API_KEY_STATUS.ENABLED
   const { chatPresets, serverAddress } = useChatPresets()
@@ -266,6 +270,23 @@ export function DataTableRowActions<TData>({
           {t('Copy Connection Info')}
           <DropdownMenuShortcut>
             <Link size={16} />
+          </DropdownMenuShortcut>
+        </DropdownMenuItem>
+        <DropdownMenuItem
+          onClick={async () => {
+            const realKey = getCachedRealKey()
+            if (!realKey) return
+            const text = buildDeliveryText(
+              { ...apiKey, key: realKey },
+              { endpoints: deliveryEndpoints, queryUrl: keyQueryUrl, t }
+            )
+            const ok = await copyToClipboard(text)
+            if (ok) toast.success(t('Copied'))
+          }}
+        >
+          {t('Copy delivery info')}
+          <DropdownMenuShortcut>
+            <ClipboardList size={16} />
           </DropdownMenuShortcut>
         </DropdownMenuItem>
         <DropdownMenuSeparator />

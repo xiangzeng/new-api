@@ -26,7 +26,16 @@ import type {
   SearchApiKeysParams,
   ApiKeyFormData,
   TokenAutoGroupsConfig,
+  CreatedApiKeyItem,
+  TokenBatchResult,
+  TokenLookupResult,
+  TokenQuotaSummary,
 } from './types'
+
+// Batch endpoints accept at most this many tokens per request
+export const BATCH_CREATE_CHUNK = 100
+export const BATCH_KEYS_CHUNK = 100
+export const BATCH_MANAGE_MAX = 500
 
 // ============================================================================
 // API Key Management
@@ -123,5 +132,47 @@ export async function fetchTokenKeysBatch(ids: number[]): Promise<{
   data?: { keys: Record<number, string> }
 }> {
   const res = await api.post('/api/token/batch/keys', { ids })
+  return res.data
+}
+
+// Create several keys with the same settings in one transaction; returns full keys
+export async function createApiKeysBatch(
+  data: ApiKeyFormData,
+  names: string[]
+): Promise<ApiResponse<{ items: CreatedApiKeyItem[] }>> {
+  const res = await api.post('/api/token/batch/create', { ...data, names })
+  return res.data
+}
+
+// Locate the current user's keys by pasted full keys or names
+export async function lookupApiKeys(
+  items: string[]
+): Promise<ApiResponse<TokenLookupResult>> {
+  const res = await api.post('/api/token/batch/lookup', { items })
+  return res.data
+}
+
+// Enable or disable several keys at once
+export async function batchUpdateApiKeyStatus(
+  ids: number[],
+  status: number
+): Promise<ApiResponse<TokenBatchResult>> {
+  const res = await api.post('/api/token/batch/status', { ids, status })
+  return res.data
+}
+
+// Add the same quota to each limited key; rejected when the total would exceed the wallet
+export async function batchAddApiKeyQuota(
+  ids: number[],
+  quota: number
+): Promise<ApiResponse<TokenBatchResult | TokenQuotaSummary>> {
+  const res = await api.post('/api/token/batch/quota', { ids, quota })
+  return res.data
+}
+
+export async function getTokenQuotaSummary(): Promise<
+  ApiResponse<TokenQuotaSummary>
+> {
+  const res = await api.get('/api/token/quota-summary')
   return res.data
 }

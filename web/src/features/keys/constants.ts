@@ -16,7 +16,7 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 
 For commercial licensing, please contact support@quantumnous.com
 */
-import { type StatusBadgeProps } from '@/components/status-badge'
+import type { StatusBadgeProps } from '@/components/status-badge'
 
 // ============================================================================
 // API Key Status Configuration
@@ -28,6 +28,8 @@ export const API_KEY_STATUS = {
   DISABLED: 2,
   EXPIRED: 3,
   EXHAUSTED: 4,
+  // Display only: the key works again after 00:00 server time
+  DAILY_EXHAUSTED: 5,
 } as const
 
 export const API_KEY_STATUSES: Record<
@@ -57,6 +59,11 @@ export const API_KEY_STATUSES: Record<
     variant: 'danger',
     value: API_KEY_STATUS.EXHAUSTED,
   },
+  [API_KEY_STATUS.DAILY_EXHAUSTED]: {
+    label: 'Daily limit reached',
+    variant: 'warning',
+    value: API_KEY_STATUS.DAILY_EXHAUSTED,
+  },
 } as const
 
 export const API_KEY_STATUS_OPTIONS = Object.values(API_KEY_STATUSES).map(
@@ -71,6 +78,9 @@ export const API_KEY_STATUS_OPTIONS = Object.values(API_KEY_STATUSES).map(
 // ============================================================================
 
 export const DEFAULT_GROUP = '' as const
+
+// React Query key of the wallet / allocated-quota summary used by oversell checks
+export const TOKEN_QUOTA_SUMMARY_QUERY_KEY = ['token-quota-summary']
 
 // ============================================================================
 // Error Messages (i18n keys: use t(ERROR_MESSAGES.xxx) when displaying)

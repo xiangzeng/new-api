@@ -30,6 +30,7 @@ import { Route as AuthenticatedChat2linkRouteImport } from './routes/_authentica
 import { Route as AuthenticatedSystemSettingsRouteRouteImport } from './routes/_authenticated/system-settings/route'
 import { Route as AboutIndexRouteImport } from './routes/about/index'
 import { Route as JTokenRouteImport } from './routes/j/$token'
+import { Route as KeyQueryIndexRouteImport } from './routes/key-query/index'
 import { Route as OauthProviderRouteImport } from './routes/oauth/$provider'
 import { Route as PricingIndexRouteImport } from './routes/pricing/index'
 import { Route as RankingsIndexRouteImport } from './routes/rankings/index'
@@ -178,6 +179,11 @@ const AboutIndexRoute = AboutIndexRouteImport.update({
 const JTokenRoute = JTokenRouteImport.update({
   id: '/j/$token',
   path: '/j/$token',
+  getParentRoute: () => rootRouteImport,
+} as any)
+const KeyQueryIndexRoute = KeyQueryIndexRouteImport.update({
+  id: '/key-query/',
+  path: '/key-query/',
   getParentRoute: () => rootRouteImport,
 } as any)
 const OauthProviderRoute = OauthProviderRouteImport.update({
@@ -463,6 +469,7 @@ export interface FileRoutesByFullPath {
   '/j/$token': typeof JTokenRoute
   '/oauth/$provider': typeof OauthProviderRoute
   '/about/': typeof AboutIndexRoute
+  '/key-query/': typeof KeyQueryIndexRoute
   '/pricing/': typeof PricingIndexRoute
   '/rankings/': typeof RankingsIndexRoute
   '/setup/': typeof SetupIndexRoute
@@ -528,6 +535,7 @@ export interface FileRoutesByTo {
   '/j/$token': typeof JTokenRoute
   '/oauth/$provider': typeof OauthProviderRoute
   '/about': typeof AboutIndexRoute
+  '/key-query': typeof KeyQueryIndexRoute
   '/pricing': typeof PricingIndexRoute
   '/rankings': typeof RankingsIndexRoute
   '/setup': typeof SetupIndexRoute
@@ -597,6 +605,7 @@ export interface FileRoutesById {
   '/j/$token': typeof JTokenRoute
   '/oauth/$provider': typeof OauthProviderRoute
   '/about/': typeof AboutIndexRoute
+  '/key-query/': typeof KeyQueryIndexRoute
   '/pricing/': typeof PricingIndexRoute
   '/rankings/': typeof RankingsIndexRoute
   '/setup/': typeof SetupIndexRoute
@@ -665,6 +674,7 @@ export interface FileRouteTypes {
     | '/j/$token'
     | '/oauth/$provider'
     | '/about/'
+    | '/key-query/'
     | '/pricing/'
     | '/rankings/'
     | '/setup/'
@@ -730,6 +740,7 @@ export interface FileRouteTypes {
     | '/j/$token'
     | '/oauth/$provider'
     | '/about'
+    | '/key-query'
     | '/pricing'
     | '/rankings'
     | '/setup'
@@ -798,6 +809,7 @@ export interface FileRouteTypes {
     | '/j/$token'
     | '/oauth/$provider'
     | '/about/'
+    | '/key-query/'
     | '/pricing/'
     | '/rankings/'
     | '/setup/'
@@ -858,6 +870,7 @@ export interface RootRouteChildren {
   JTokenRoute: typeof JTokenRoute
   OauthProviderRoute: typeof OauthProviderRoute
   AboutIndexRoute: typeof AboutIndexRoute
+  KeyQueryIndexRoute: typeof KeyQueryIndexRoute
   PricingIndexRoute: typeof PricingIndexRoute
   RankingsIndexRoute: typeof RankingsIndexRoute
   SetupIndexRoute: typeof SetupIndexRoute
@@ -1011,6 +1024,13 @@ declare module '@tanstack/react-router' {
       path: '/j/$token'
       fullPath: '/j/$token'
       preLoaderRoute: typeof JTokenRouteImport
+      parentRoute: typeof rootRouteImport
+    }
+    '/key-query/': {
+      id: '/key-query/'
+      path: '/key-query'
+      fullPath: '/key-query/'
+      preLoaderRoute: typeof KeyQueryIndexRouteImport
       parentRoute: typeof rootRouteImport
     }
     '/oauth/$provider': {
@@ -1491,6 +1511,7 @@ const rootRouteChildren: RootRouteChildren = {
   JTokenRoute: JTokenRoute,
   OauthProviderRoute: OauthProviderRoute,
   AboutIndexRoute: AboutIndexRoute,
+  KeyQueryIndexRoute: KeyQueryIndexRoute,
   PricingIndexRoute: PricingIndexRoute,
   RankingsIndexRoute: RankingsIndexRoute,
   SetupIndexRoute: SetupIndexRoute,

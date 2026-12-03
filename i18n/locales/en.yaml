@@ -51,6 +51,7 @@ token.db_error: "Invalid token, database query error, please contact administrat
 token.auto_groups_too_many: "A token can select at most {{.Max}} Auto groups"
 token.auto_groups_duplicate: "Auto group {{.Group}} is duplicated"
 token.auto_groups_invalid: "Auto group {{.Group}} is unavailable or unauthorized"
+token.quota_over_wallet: "After adding, the unused quota allocated to tokens would exceed your wallet balance: wallet {{.Wallet}}, allocated {{.Allocated}}, at most {{.Available}} more can be allocated"
 
 # Redemption messages
 redemption.name_length: "Redemption code name length must be between 1-20"

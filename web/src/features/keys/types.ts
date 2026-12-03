@@ -105,6 +105,30 @@ export interface TokenAutoGroupsConfig {
   max_count: number
 }
 
+// Wallet balance versus the unused quota already handed out to limited keys
+export interface TokenQuotaSummary {
+  wallet_quota: number
+  allocated_quota: number
+  unlimited_count: number
+}
+
+export interface CreatedApiKeyItem {
+  id: number
+  name: string
+  key: string
+}
+
+export interface TokenBatchResult {
+  changed: number
+  skipped: number
+  summary?: TokenQuotaSummary
+}
+
+export interface TokenLookupResult {
+  items: ApiKey[]
+  unmatched: string[]
+}
+
 // ============================================================================
 // Dialog Types
 // ============================================================================
@@ -115,3 +139,5 @@ export type ApiKeysDialogType =
   | 'delete'
   | 'batch-delete'
   | 'cc-switch'
+  | 'batch-created'
+  | 'batch-manage'

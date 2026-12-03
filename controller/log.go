@@ -80,7 +80,9 @@ func GetLogByKey(c *gin.Context) {
 		})
 		return
 	}
-	logs, err := model.GetLogByTokenId(tokenId)
+	// 持 key 的人可能是代理卖出的买家：只返回扣费记录的白名单字段，
+	// 不暴露账号用户名、令牌名、渠道、分组、IP、计费倍率等内部信息
+	logs, err := model.GetTokenBuyerLogs(tokenId)
 	if err != nil {
 		c.JSON(200, gin.H{
 			"success": false,

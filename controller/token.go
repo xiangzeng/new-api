@@ -282,6 +282,12 @@ func GetTokenUsage(c *gin.Context) {
 	if expiredAt == -1 {
 		expiredAt = 0
 	}
+	// 每日额度与实际状态供买家公开查询页使用；dailyAvailable 在不限每日额度时为 -1
+	dailyUsed := token.TodayUsedQuota()
+	dailyAvailable := -1
+	if token.DailyQuotaLimit > 0 {
+		dailyAvailable = max(token.DailyQuotaLimit-dailyUsed, 0)
+	}
 
 	c.JSON(http.StatusOK, gin.H{
 		"code":    true,
@@ -296,6 +302,10 @@ func GetTokenUsage(c *gin.Context) {
 			"model_limits":         token.GetModelLimitsMap(),
 			"model_limits_enabled": token.ModelLimitsEnabled,
 			"expires_at":           expiredAt,
+			"daily_quota_limit":    token.DailyQuotaLimit,
+			"daily_used_quota":     dailyUsed,
+			"daily_available":      dailyAvailable,
+			"effective_status":     token.EffectiveStatus(),
 		},
 	})
 }
@@ -307,24 +317,12 @@ func AddToken(c *gin.Context) {
 		common.ApiError(c, err)
 		return
 	}
-	token := request.Token
-	if len(token.Name) > 50 {
+	if len(request.Name) > 50 {
 		common.ApiErrorI18n(c, i18n.MsgTokenNameTooLong)
 		return
 	}
-	// 非无限额度时，检查额度值是否超出有效范围
-	if !token.UnlimitedQuota {
-		if token.RemainQuota < 0 {
-			common.ApiErrorI18n(c, i18n.MsgTokenQuotaNegative)
-			return
-		}
-		maxQuotaValue := int((1000000000 * common.QuotaPerUnit))
-		if token.RemainQuota > maxQuotaValue {
-			common.ApiErrorI18n(c, i18n.MsgTokenQuotaExceedMax, map[string]any{"Max": maxQuotaValue})
-			return
-		}
-	}
-	if !validateTokenDailyQuotaLimit(c, token.DailyQuotaLimit) {
+	cleanToken, ok := buildNewToken(c, &request)
+	if !ok {
 		return
 	}
 	// 检查用户令牌数量是否已达上限
@@ -341,26 +339,57 @@ func AddToken(c *gin.Context) {
 		})
 		return
 	}
-	if token.Group == "auto" {
-		if !setTokenAutoGroups(c, &token, request.AutoGroups.Groups) {
-			return
-		}
-	} else {
-		token.CrossGroupRetry = false
-		_ = token.SetAutoGroups(nil)
-	}
 	key, err := common.GenerateKey()
 	if err != nil {
 		common.ApiErrorI18n(c, i18n.MsgTokenGenerateFailed)
 		common.SysLog("failed to generate token key: " + err.Error())
 		return
 	}
-	cleanToken := model.Token{
+	cleanToken.Name = request.Name
+	cleanToken.Key = key
+	err = cleanToken.Insert()
+	if err != nil {
+		common.ApiError(c, err)
+		return
+	}
+	c.JSON(http.StatusOK, gin.H{
+		"success": true,
+		"message": "",
+	})
+}
+
+// buildNewToken 校验创建令牌的请求（额度、每日额度、自动分组），返回除 Name、Key 外
+// 已填好的新令牌；单个创建与批量创建共用，校验失败时已写好错误响应。
+func buildNewToken(c *gin.Context, request *tokenRequest) (model.Token, bool) {
+	token := request.Token
+	// 非无限额度时，检查额度值是否超出有效范围
+	if !token.UnlimitedQuota {
+		if token.RemainQuota < 0 {
+			common.ApiErrorI18n(c, i18n.MsgTokenQuotaNegative)
+			return model.Token{}, false
+		}
+		maxQuotaValue := int((1000000000 * common.QuotaPerUnit))
+		if token.RemainQuota > maxQuotaValue {
+			common.ApiErrorI18n(c, i18n.MsgTokenQuotaExceedMax, map[string]any{"Max": maxQuotaValue})
+			return model.Token{}, false
+		}
+	}
+	if !validateTokenDailyQuotaLimit(c, token.DailyQuotaLimit) {
+		return model.Token{}, false
+	}
+	if token.Group == "auto" {
+		if !setTokenAutoGroups(c, &token, request.AutoGroups.Groups) {
+			return model.Token{}, false
+		}
+	} else {
+		token.CrossGroupRetry = false
+		_ = token.SetAutoGroups(nil)
+	}
+	now := common.GetTimestamp()
+	return model.Token{
 		UserId:             c.GetInt("id"),
-		Name:               token.Name,
-		Key:                key,
-		CreatedTime:        common.GetTimestamp(),
-		AccessedTime:       common.GetTimestamp(),
+		CreatedTime:        now,
+		AccessedTime:       now,
 		ExpiredTime:        token.ExpiredTime,
 		RemainQuota:        token.RemainQuota,
 		UnlimitedQuota:     token.UnlimitedQuota,
@@ -371,16 +400,7 @@ func AddToken(c *gin.Context) {
 		Group:              token.Group,
 		CrossGroupRetry:    token.CrossGroupRetry,
 		AutoGroups:         token.AutoGroups,
-	}
-	err = cleanToken.Insert()
-	if err != nil {
-		common.ApiError(c, err)
-		return
-	}
-	c.JSON(http.StatusOK, gin.H{
-		"success": true,
-		"message": "",
-	})
+	}, true
 }
 
 func DeleteToken(c *gin.Context) {

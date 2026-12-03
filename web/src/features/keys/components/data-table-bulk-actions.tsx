@@ -16,8 +16,15 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 
 For commercial licensing, please contact support@quantumnous.com
 */
-import { type Table } from '@tanstack/react-table'
-import { Copy, Trash2, Loader2 } from 'lucide-react'
+import type { Table } from '@tanstack/react-table'
+import {
+  Copy,
+  Trash2,
+  Loader2,
+  ClipboardList,
+  Download,
+  ListChecks,
+} from 'lucide-react'
 import { useState, useCallback } from 'react'
 import { useTranslation } from 'react-i18next'
 import { toast } from 'sonner'
@@ -30,8 +37,16 @@ import {
   TooltipTrigger,
 } from '@/components/ui/tooltip'
 import { copyToClipboard } from '@/lib/copy-to-clipboard'
+import dayjs from '@/lib/dayjs'
 
-import { type ApiKey } from '../types'
+import {
+  buildDeliveryCsv,
+  buildDeliveryTextBundle,
+  downloadTextFile,
+  getEffectiveKeyStatus,
+  type DeliveryKey,
+} from '../lib/delivery'
+import type { ApiKey } from '../types'
 import { ApiKeysMultiDeleteDialog } from './api-keys-multi-delete-dialog'
 import { useApiKeys } from './api-keys-provider'
 
@@ -43,10 +58,64 @@ export function DataTableBulkActions<TData>({
   table,
 }: DataTableBulkActionsProps<TData>) {
   const { t } = useTranslation()
-  const { resolveRealKeysBatch } = useApiKeys()
+  const {
+    resolveRealKeysBatch,
+    deliveryEndpoints,
+    keyQueryUrl,
+    setBatchManageTargets,
+    setOpen,
+  } = useApiKeys()
   const [showDeleteConfirm, setShowDeleteConfirm] = useState(false)
   const [isCopying, setIsCopying] = useState(false)
+  const [deliveryBusy, setDeliveryBusy] = useState<'copy' | 'csv' | null>(null)
   const selectedRows = table.getFilteredSelectedRowModel().rows
+
+  // Selected rows with their full keys, in table order
+  const resolveDeliveryKeys = useCallback(async (): Promise<DeliveryKey[]> => {
+    const apiKeys = selectedRows.map((row) => row.original as ApiKey)
+    const keysMap = await resolveRealKeysBatch(apiKeys.map((k) => k.id))
+    return apiKeys.flatMap((apiKey) => {
+      const realKey = keysMap[apiKey.id]
+      if (!realKey) return []
+      return [
+        {
+          ...apiKey,
+          key: realKey,
+          effectiveStatus: getEffectiveKeyStatus(apiKey),
+        },
+      ]
+    })
+  }, [selectedRows, resolveRealKeysBatch])
+
+  const handleDelivery = useCallback(
+    async (mode: 'copy' | 'csv') => {
+      if (selectedRows.length === 0) return
+      setDeliveryBusy(mode)
+      try {
+        const keys = await resolveDeliveryKeys()
+        if (keys.length === 0) return
+        const ctx = { endpoints: deliveryEndpoints, queryUrl: keyQueryUrl, t }
+        if (mode === 'csv') {
+          downloadTextFile(
+            `api-keys-${dayjs().format('YYYYMMDD-HHmmss')}.csv`,
+            buildDeliveryCsv(keys, ctx)
+          )
+          return
+        }
+        const ok = await copyToClipboard(buildDeliveryTextBundle(keys, ctx))
+        if (ok) {
+          toast.success(t('Copied {{count}} key(s)', { count: keys.length }))
+        } else {
+          toast.error(t('Failed to copy keys'))
+        }
+      } catch {
+        toast.error(t('Failed to copy keys'))
+      } finally {
+        setDeliveryBusy(null)
+      }
+    },
+    [selectedRows, resolveDeliveryKeys, deliveryEndpoints, keyQueryUrl, t]
+  )
 
   const handleBatchCopy = useCallback(async () => {
     if (selectedRows.length === 0) return
@@ -104,6 +173,78 @@ export function DataTableBulkActions<TData>({
           </TooltipTrigger>
           <TooltipContent>
             <p>{t('Copy selected keys')}</p>
+          </TooltipContent>
+        </Tooltip>
+
+        <Tooltip>
+          <TooltipTrigger
+            render={
+              <Button
+                variant='outline'
+                size='icon'
+                className='size-8'
+                onClick={() => handleDelivery('copy')}
+                disabled={deliveryBusy !== null}
+                aria-label={t('Copy delivery info')}
+              />
+            }
+          >
+            {deliveryBusy === 'copy' ? (
+              <Loader2 className='size-4 animate-spin' />
+            ) : (
+              <ClipboardList className='size-4' />
+            )}
+          </TooltipTrigger>
+          <TooltipContent>
+            <p>{t('Copy delivery info')}</p>
+          </TooltipContent>
+        </Tooltip>
+
+        <Tooltip>
+          <TooltipTrigger
+            render={
+              <Button
+                variant='outline'
+                size='icon'
+                className='size-8'
+                onClick={() => handleDelivery('csv')}
+                disabled={deliveryBusy !== null}
+                aria-label={t('Export CSV')}
+              />
+            }
+          >
+            {deliveryBusy === 'csv' ? (
+              <Loader2 className='size-4 animate-spin' />
+            ) : (
+              <Download className='size-4' />
+            )}
+          </TooltipTrigger>
+          <TooltipContent>
+            <p>{t('Export CSV')}</p>
+          </TooltipContent>
+        </Tooltip>
+
+        <Tooltip>
+          <TooltipTrigger
+            render={
+              <Button
+                variant='outline'
+                size='icon'
+                className='size-8'
+                onClick={() => {
+                  setBatchManageTargets(
+                    selectedRows.map((row) => row.original as ApiKey)
+                  )
+                  setOpen('batch-manage')
+                }}
+                aria-label={t('Manage in bulk')}
+              />
+            }
+          >
+            <ListChecks className='size-4' />
+          </TooltipTrigger>
+          <TooltipContent>
+            <p>{t('Disable, enable or add quota')}</p>
           </TooltipContent>
         </Tooltip>
 

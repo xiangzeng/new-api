@@ -115,15 +115,32 @@ function installApiFixtures(createdPayloads: Array<Record<string, unknown>>) {
             data: { groups: ['vip', 'default'], max_count: 3 },
           },
         }
+      case '/api/token/quota-summary':
+        return {
+          data: {
+            success: true,
+            data: { wallet_quota: 0, allocated_quota: 0, unlimited_count: 0 },
+          },
+        }
       default:
         throw new Error(`Unexpected GET ${url}`)
     }
   }
+  // Records one payload per created key for both single and batch creation
   apiClient.post = async (url, data) => {
-    assert.equal(url, '/api/token/')
     assert.ok(data && typeof data === 'object')
-    createdPayloads.push(data as Record<string, unknown>)
-    return { data: { success: true, data: {} } }
+    const payload = data as Record<string, unknown>
+    if (url === '/api/token/') {
+      createdPayloads.push(payload)
+      return { data: { success: true, data: {} } }
+    }
+    assert.equal(url, '/api/token/batch/create')
+    const { names, ...settings } = payload as { names: string[] }
+    const items = names.map((name, index) => {
+      createdPayloads.push({ ...settings, name })
+      return { id: index + 1, name, key: `batchkey${index + 1}` }
+    })
+    return { data: { success: true, data: { items } } }
   }
 }
 
@@ -316,7 +333,10 @@ describe('API keys mutate drawer Auto group integration', () => {
     )
 
     assert.equal(createdPayloads.length, 2)
-    assert.equal(createdPayloads[0]?.name, 'batch')
+    assert.deepEqual(
+      createdPayloads.map((payload) => payload.name),
+      ['batch-001', 'batch-002']
+    )
     for (const payload of createdPayloads) {
       assert.equal(payload.group, 'auto')
       assert.deepEqual(payload.auto_groups, [])

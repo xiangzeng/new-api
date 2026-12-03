@@ -65,10 +65,13 @@ import { Textarea } from '@/components/ui/textarea'
 import { useStatus } from '@/hooks/use-status'
 import { getUserModels, getUserGroups } from '@/lib/api'
 import { getCurrencyDisplay, getCurrencyLabel } from '@/lib/currency'
+import { parseQuotaFromDollars } from '@/lib/format'
 import { cn } from '@/lib/utils'
 
 import {
+  BATCH_CREATE_CHUNK,
   createApiKey,
+  createApiKeysBatch,
   updateApiKey,
   getApiKey,
   getTokenAutoGroups,
@@ -81,13 +84,51 @@ import {
   transformFormDataToPayload,
   transformApiKeyToFormDefaults,
 } from '../lib'
-import type { ApiKey } from '../types'
+import { buildBatchKeyNames, type DeliveryKey } from '../lib/delivery'
+import type { ApiKey, ApiKeyFormData } from '../types'
 import {
   ApiKeyGroupCombobox,
   type ApiKeyGroupOption,
 } from './api-key-group-combobox'
 import { useApiKeys } from './api-keys-provider'
 import { AutoGroupOrderEditor } from './auto-group-order-editor'
+import { OversellHint } from './oversell-hint'
+
+const MAX_TOKEN_NAME_LENGTH = 50
+// Upper bound of the quantity field; the server also enforces the per-user key limit
+const MAX_BATCH_CREATE_COUNT = 1000
+
+/**
+ * Create `names.length` keys in chunks. Stops at the first failed chunk and
+ * returns what was created so far together with the error message.
+ */
+async function createKeysInChunks(
+  payload: ApiKeyFormData,
+  names: string[]
+): Promise<{ created: DeliveryKey[]; error?: string }> {
+  const created: DeliveryKey[] = []
+  for (let i = 0; i < names.length; i += BATCH_CREATE_CHUNK) {
+    const result = await createApiKeysBatch(
+      payload,
+      names.slice(i, i + BATCH_CREATE_CHUNK)
+    )
+    if (!result.success || !result.data) {
+      return { created, error: result.message }
+    }
+    for (const item of result.data.items) {
+      created.push({
+        name: item.name,
+        key: `sk-${item.key}`,
+        remain_quota: payload.remain_quota,
+        used_quota: 0,
+        unlimited_quota: payload.unlimited_quota,
+        daily_quota_limit: payload.daily_quota_limit,
+        expired_time: payload.expired_time,
+      })
+    }
+  }
+  return { created }
+}
 
 type ApiKeyMutateDrawerProps = {
   open: boolean
@@ -103,7 +144,7 @@ export function ApiKeysMutateDrawer({
   const { t } = useTranslation()
   const isUpdate = !!currentRow
   const currentRowId = currentRow?.id
-  const { triggerRefresh } = useApiKeys()
+  const { triggerRefresh, setOpen, setCreatedKeys } = useApiKeys()
   const { status, loading: statusLoading } = useStatus()
   const [isSubmitting, setIsSubmitting] = useState(false)
   const [advancedOpen, setAdvancedOpen] = useState(false)
@@ -294,35 +335,39 @@ export function ApiKeysMutateDrawer({
         } else {
           toast.error(result.message || t(ERROR_MESSAGES.UPDATE_FAILED))
         }
-      } else {
-        // Create mode - handle batch creation
-        const count = data.tokenCount || 1
-        let successCount = 0
-
-        for (let i = 0; i < count; i++) {
-          const result = await createApiKey({
-            ...basePayload,
-            name:
-              i === 0 && data.name
-                ? data.name
-                : `${data.name || 'default'}-${Math.random().toString(36).slice(2, 8)}`,
-          })
-          if (result.success) {
-            successCount++
-          } else {
-            toast.error(result.message || t(ERROR_MESSAGES.CREATE_FAILED))
-            break
-          }
-        }
-
-        if (successCount > 0) {
+      } else if ((data.tokenCount || 1) <= 1) {
+        const result = await createApiKey(basePayload)
+        if (result.success) {
           toast.success(
-            t('Successfully created {{count}} API Key(s)', {
-              count: successCount,
-            })
+            t('Successfully created {{count}} API Key(s)', { count: 1 })
           )
           onOpenChange(false)
           triggerRefresh()
+        } else {
+          toast.error(result.message || t(ERROR_MESSAGES.CREATE_FAILED))
+        }
+      } else {
+        // Batch: numbered names, created in one transaction per chunk, then
+        // shown once in the result dialog for copying / exporting
+        const names = buildBatchKeyNames(data.name, data.tokenCount || 1)
+        if (names.some((name) => name.length > MAX_TOKEN_NAME_LENGTH)) {
+          toast.error(t('Name is too long for numbered batch names'))
+          return
+        }
+        const { created, error } = await createKeysInChunks(basePayload, names)
+        if (error !== undefined) {
+          toast.error(error || t(ERROR_MESSAGES.CREATE_FAILED))
+        }
+        if (created.length > 0) {
+          toast.success(
+            t('Successfully created {{count}} API Key(s)', {
+              count: created.length,
+            })
+          )
+          triggerRefresh()
+          setCreatedKeys(created)
+          setOpen('batch-created')
+          form.reset()
         }
       }
     } catch {
@@ -362,6 +407,22 @@ export function ApiKeysMutateDrawer({
     : t('Enter quota in {{currency}}', { currency: currencyLabel })
   const autoGroupsMode = form.watch('auto_groups_mode')
   const unlimitedQuota = form.watch('unlimited_quota')
+  const remainQuotaInput = form.watch('remain_quota_dollars')
+  const tokenCountInput = form.watch('tokenCount')
+
+  // Net quota this save hands out to keys, for the oversell warning
+  const newRemainQuota = unlimitedQuota
+    ? 0
+    : parseQuotaFromDollars(remainQuotaInput || 0)
+  let addedQuota = newRemainQuota * (tokenCountInput || 1)
+  if (isUpdate) {
+    const previous = apiKeyData?.data
+    const previousAllocated =
+      previous && !previous.unlimited_quota
+        ? Math.max(previous.remain_quota, 0)
+        : 0
+    addedQuota = newRemainQuota - previousAllocated
+  }
 
   return (
     <Sheet
@@ -584,17 +645,21 @@ export function ApiKeysMutateDrawer({
                           {...field}
                           type='number'
                           min='1'
+                          max={MAX_BATCH_CREATE_COUNT}
                           placeholder={t('Number of keys to create')}
                           onChange={(e) =>
                             field.onChange(
-                              Number.parseInt(e.target.value, 10) || 1
+                              Math.min(
+                                Number.parseInt(e.target.value, 10) || 1,
+                                MAX_BATCH_CREATE_COUNT
+                              )
                             )
                           }
                         />
                       </FormControl>
                       <FormDescription>
                         {t(
-                          'Create multiple API keys at once (random suffix will be added to names)'
+                          'Create multiple API keys at once; names get a number suffix such as name-001, and the keys can be copied or exported right after creation'
                         )}
                       </FormDescription>
                       <FormMessage />
@@ -694,6 +759,8 @@ export function ApiKeysMutateDrawer({
                   </FormItem>
                 )}
               />
+
+              <OversellHint addedQuota={addedQuota} enabled={open} />
             </SideDrawerSection>
 
             <Collapsible open={advancedOpen} onOpenChange={setAdvancedOpen}>

@@ -52,6 +52,7 @@ token.db_error: "無效的令牌，資料庫查詢出錯，請聯繫管理員"
 token.auto_groups_too_many: "每個令牌最多可選擇 {{.Max}} 個 Auto 分組"
 token.auto_groups_duplicate: "Auto 分組 {{.Group}} 重複"
 token.auto_groups_invalid: "Auto 分組 {{.Group}} 不可用或無權存取"
+token.quota_over_wallet: "加額度後分配給令牌的未用額度將超過錢包餘額：錢包餘額 {{.Wallet}}，已分配 {{.Allocated}}，最多還能分配 {{.Available}}"
 
 # Redemption messages
 redemption.name_length: "兌換碼名稱長度必須在1-20之間"

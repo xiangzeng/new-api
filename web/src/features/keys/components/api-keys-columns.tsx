@@ -36,6 +36,7 @@ import { formatQuota } from '@/lib/format'
 import { cn } from '@/lib/utils'
 
 import { API_KEY_STATUSES } from '../constants'
+import { getEffectiveKeyStatus } from '../lib/delivery'
 import type { ApiKey } from '../types'
 import { ApiKeyGroupCell } from './api-key-group-cell'
 import { ApiKeyTimestampCell } from './api-key-timestamp-cell'
@@ -116,7 +117,9 @@ export function useApiKeysColumns(now: number): ColumnDef<ApiKey>[] {
       meta: { mobileTitle: true },
     },
     {
-      accessorKey: 'status',
+      id: 'status',
+      // Show whether the key works right now, not just the stored status
+      accessorFn: (apiKey) => getEffectiveKeyStatus(apiKey),
       header: t('Status'),
       cell: ({ row }) => {
         const statusConfig = API_KEY_STATUSES[row.getValue('status') as number]

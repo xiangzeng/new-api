@@ -47,8 +47,12 @@ var auditContentTemplates = map[string]string{
 
 	"redemption.create": "Created ${count} redemption codes named ${name} (${quota} each)",
 
-	"token.key_view":       "Viewed the full key of token ${name} (ID: ${id})",
-	"token.key_view_batch": "Viewed the full keys of ${count} tokens",
+	"token.key_view":        "Viewed the full key of token ${name} (ID: ${id})",
+	"token.key_view_batch":  "Viewed the full keys of ${count} tokens",
+	"token.create_batch":    "Batch created ${count} tokens",
+	"token.enable_batch":    "Batch enabled ${count} tokens",
+	"token.disable_batch":   "Batch disabled ${count} tokens",
+	"token.quota_add_batch": "Added ${quota} quota to each of ${count} tokens",
 
 	"usage_anomaly.resolve":        "Marked usage alert #${id} for ${username} as handled",
 	"usage_anomaly.false_positive": "Marked usage alert #${id} for ${username} as a false positive",

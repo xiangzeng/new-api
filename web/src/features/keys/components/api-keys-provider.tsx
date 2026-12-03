@@ -16,15 +16,36 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 
 For commercial licensing, please contact support@quantumnous.com
 */
-import React, { useState, useCallback, useRef, useEffect } from 'react'
+import React, { useState, useCallback, useRef, useEffect, useMemo } from 'react'
 import { useTranslation } from 'react-i18next'
 import { toast } from 'sonner'
 
 import useDialogState from '@/hooks/use-dialog'
+import { useStatus } from '@/hooks/use-status'
 
-import { fetchTokenKey, fetchTokenKeysBatch } from '../api'
+import { BATCH_KEYS_CHUNK, fetchTokenKey, fetchTokenKeysBatch } from '../api'
 import { ERROR_MESSAGES } from '../constants'
-import { type ApiKey, type ApiKeysDialogType } from '../types'
+import {
+  DELIVERY_ENDPOINTS_STORAGE_KEY,
+  getDeliveryEndpointOptions,
+  getKeyQueryUrl,
+  resolveSelectedEndpoints,
+  type DeliveryEndpoint,
+  type DeliveryKey,
+} from '../lib/delivery'
+import type { ApiKey, ApiKeysDialogType } from '../types'
+
+function loadSavedEndpointUrls(): string[] {
+  try {
+    const raw = localStorage.getItem(DELIVERY_ENDPOINTS_STORAGE_KEY)
+    const parsed: unknown = raw ? JSON.parse(raw) : []
+    return Array.isArray(parsed)
+      ? parsed.filter((url): url is string => typeof url === 'string')
+      : []
+  } catch {
+    return []
+  }
+}
 
 type ApiKeysContextType = {
   open: ApiKeysDialogType | null
@@ -41,6 +62,15 @@ type ApiKeysContextType = {
   loadingKeys: Record<number, boolean>
   copiedKeyId: number | null
   markKeyCopied: (id: number) => void
+  // Delivery info handed to key buyers
+  deliveryEndpointOptions: DeliveryEndpoint[]
+  deliveryEndpoints: DeliveryEndpoint[]
+  setDeliveryEndpointUrls: (urls: string[]) => void
+  keyQueryUrl: string
+  createdKeys: DeliveryKey[]
+  setCreatedKeys: React.Dispatch<React.SetStateAction<DeliveryKey[]>>
+  batchManageTargets: ApiKey[]
+  setBatchManageTargets: React.Dispatch<React.SetStateAction<ApiKey[]>>
 }
 
 const ApiKeysContext = React.createContext<ApiKeysContextType | null>(null)
@@ -58,6 +88,36 @@ export function ApiKeysProvider({ children }: { children: React.ReactNode }) {
 
   const [copiedKeyId, setCopiedKeyId] = useState<number | null>(null)
   const copiedTimerRef = useRef<ReturnType<typeof setTimeout>>(undefined)
+
+  const [createdKeys, setCreatedKeys] = useState<DeliveryKey[]>([])
+  const [batchManageTargets, setBatchManageTargets] = useState<ApiKey[]>([])
+
+  const { status } = useStatus()
+  const origin = typeof window === 'undefined' ? '' : window.location.origin
+  const deliveryEndpointOptions = useMemo(
+    () => getDeliveryEndpointOptions(status, origin),
+    [status, origin]
+  )
+  const [savedEndpointUrls, setSavedEndpointUrls] = useState<string[]>(
+    loadSavedEndpointUrls
+  )
+  const deliveryEndpoints = useMemo(
+    () => resolveSelectedEndpoints(deliveryEndpointOptions, savedEndpointUrls),
+    [deliveryEndpointOptions, savedEndpointUrls]
+  )
+  const setDeliveryEndpointUrls = useCallback((urls: string[]) => {
+    setSavedEndpointUrls(urls)
+    try {
+      localStorage.setItem(DELIVERY_ENDPOINTS_STORAGE_KEY, JSON.stringify(urls))
+    } catch {
+      /* empty */
+    }
+  }, [])
+  const serverAddress =
+    typeof status?.server_address === 'string' && status.server_address
+      ? status.server_address
+      : origin
+  const keyQueryUrl = getKeyQueryUrl(serverAddress)
 
   useEffect(() => {
     return () => clearTimeout(copiedTimerRef.current)
@@ -122,22 +182,27 @@ export function ApiKeysProvider({ children }: { children: React.ReactNode }) {
       }
 
       try {
-        const res = await fetchTokenKeysBatch(uncachedIds)
-        if (res.success && res.data?.keys) {
-          const newKeys: Record<number, string> = {}
+        // The server returns at most BATCH_KEYS_CHUNK keys per request
+        const newKeys: Record<number, string> = {}
+        for (let i = 0; i < uncachedIds.length; i += BATCH_KEYS_CHUNK) {
+          const res = await fetchTokenKeysBatch(
+            uncachedIds.slice(i, i + BATCH_KEYS_CHUNK)
+          )
+          if (!res.success || !res.data?.keys) {
+            toast.error(res.message || t(ERROR_MESSAGES.UNEXPECTED))
+            return {}
+          }
           for (const [idStr, key] of Object.entries(res.data.keys)) {
             newKeys[Number(idStr)] = `sk-${key}`
           }
-          setResolvedKeys((prev) => ({ ...prev, ...newKeys }))
-
-          const result: Record<number, string> = { ...newKeys }
-          for (const id of ids) {
-            if (resolvedKeys[id]) result[id] = resolvedKeys[id]
-          }
-          return result
         }
-        toast.error(res.message || t(ERROR_MESSAGES.UNEXPECTED))
-        return {}
+        setResolvedKeys((prev) => ({ ...prev, ...newKeys }))
+
+        const result: Record<number, string> = { ...newKeys }
+        for (const id of ids) {
+          if (resolvedKeys[id]) result[id] = resolvedKeys[id]
+        }
+        return result
       } catch {
         toast.error(t(ERROR_MESSAGES.UNEXPECTED))
         return {}
@@ -171,6 +236,14 @@ export function ApiKeysProvider({ children }: { children: React.ReactNode }) {
         loadingKeys,
         copiedKeyId,
         markKeyCopied,
+        deliveryEndpointOptions,
+        deliveryEndpoints,
+        setDeliveryEndpointUrls,
+        keyQueryUrl,
+        createdKeys,
+        setCreatedKeys,
+        batchManageTargets,
+        setBatchManageTargets,
       }}
     >
       {children}
