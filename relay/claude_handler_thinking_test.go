@@ -76,6 +76,34 @@ func TestNormalizeClaudeLegacyThinkingKeepsDisplay(t *testing.T) {
 	assert.Nil(t, request.OutputConfig)
 }
 
+func TestNormalizeClaudeLegacyThinkingDropsDisabledForOpus55(t *testing.T) {
+	// Channels map opus 5.5 to either naming before the request reaches the upstream.
+	for _, model := range []string{"claude-opus-5-5", "claude-opus-5.5"} {
+		t.Run(model, func(t *testing.T) {
+			request := &dto.ClaudeRequest{
+				Model:        model,
+				Thinking:     &dto.Thinking{Type: "disabled"},
+				Temperature:  common.GetPointer[float64](0.7),
+				TopP:         common.GetPointer[float64](0.95),
+				TopK:         common.GetPointer[int](40),
+				OutputConfig: json.RawMessage(`{"effort":"low"}`),
+			}
+
+			normalizeClaudeLegacyThinking(request)
+
+			assert.Nil(t, request.Thinking)
+			assert.Nil(t, request.Temperature)
+			assert.Nil(t, request.TopP)
+			assert.Nil(t, request.TopK)
+			assert.Equal(t, "low", request.GetEfforts())
+
+			body, err := common.Marshal(request)
+			require.NoError(t, err)
+			assert.NotContains(t, string(body), `"thinking"`)
+		})
+	}
+}
+
 func TestNormalizeClaudeLegacyThinkingLeavesOthersUntouched(t *testing.T) {
 	tests := []struct {
 		name     string
@@ -86,6 +114,8 @@ func TestNormalizeClaudeLegacyThinkingLeavesOthersUntouched(t *testing.T) {
 		{name: "older sonnet keeps enabled", model: "claude-sonnet-4-5", thinking: &dto.Thinking{Type: "enabled", BudgetTokens: common.GetPointer[int](2048)}},
 		{name: "adaptive unchanged", model: "claude-opus-5-5", thinking: &dto.Thinking{Type: "adaptive", Display: "summarized"}},
 		{name: "disabled unchanged", model: "claude-opus-4-8", thinking: &dto.Thinking{Type: "disabled"}},
+		{name: "sonnet 5.5 keeps disabled", model: "claude-sonnet-5-5", thinking: &dto.Thinking{Type: "disabled"}},
+		{name: "opus 5 keeps disabled", model: "claude-opus-5", thinking: &dto.Thinking{Type: "disabled"}},
 		{name: "no thinking", model: "claude-opus-5-5", thinking: nil},
 	}
 

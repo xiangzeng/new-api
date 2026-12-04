@@ -254,19 +254,32 @@ func claudeModelRejectsBudgetThinking(model string) bool {
 	return false
 }
 
-// normalizeClaudeLegacyThinking rewrites a client-sent thinking.type="enabled"
-// to adaptive for models that only accept adaptive thinking (e.g. Claude Code's
-// web search side query still sends budget_tokens to claude-opus-5-5), instead
-// of letting the upstream return 400. Client output_config is kept as is;
-// sampling params are dropped because these models reject them too.
+// normalizeClaudeLegacyThinking rewrites client-sent thinking values that the
+// upstream would reject with 400, instead of failing the request:
+//   - thinking.type="enabled" becomes adaptive for models that only accept
+//     adaptive thinking (e.g. Claude Code's web search side query still sends
+//     budget_tokens to claude-opus-5-5).
+//   - thinking.type="disabled" is dropped for Opus 5.5, whose upstream only
+//     accepts adaptive or an omitted thinking field ("requires adaptive
+//     thinking; omit thinking ..."). Kiro-RS drops it the same way.
+//
+// Client output_config is kept as is; sampling params are dropped because
+// these models reject them too.
 func normalizeClaudeLegacyThinking(request *dto.ClaudeRequest) {
-	if request.Thinking == nil || request.Thinking.Type != "enabled" ||
-		!claudeModelRejectsBudgetThinking(request.Model) {
+	if request.Thinking == nil {
 		return
 	}
-	request.Thinking = &dto.Thinking{
-		Type:    "adaptive",
-		Display: request.Thinking.Display,
+	switch {
+	case request.Thinking.Type == "enabled" && claudeModelRejectsBudgetThinking(request.Model):
+		request.Thinking = &dto.Thinking{
+			Type:    "adaptive",
+			Display: request.Thinking.Display,
+		}
+	case request.Thinking.Type == "disabled" &&
+		(strings.HasPrefix(request.Model, "claude-opus-5-5") || strings.HasPrefix(request.Model, "claude-opus-5.5")):
+		request.Thinking = nil
+	default:
+		return
 	}
 	request.Temperature = nil
 	request.TopP = nil
