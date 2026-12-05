@@ -112,6 +112,7 @@ type User struct {
 	LastLoginAt        int64                      `json:"last_login_at" gorm:"default:0;column:last_login_at"`
 	AuthVersion        int64                      `json:"-" gorm:"type:bigint;not null;default:1;column:auth_version"`
 	AdminPermissions   map[string]map[string]bool `json:"admin_permissions,omitempty" gorm:"-:all"`
+	TransferredQuota   int64                      `json:"reseller_transferred_quota,omitempty" gorm:"-:all"` // 经代理划转/发券转出的额度，仅管理员用户列表填充
 }
 
 func (user *User) ToBaseUser() *UserBase {
@@ -400,6 +401,10 @@ func GetAllUsers(pageInfo *common.PageInfo, sortOptions ...UserSortOptions) (use
 		return nil, 0, err
 	}
 
+	// 转出额度只是列表显示的补充信息，查不到时照常返回用户列表
+	if fillErr := FillResellerTransferredQuota(users); fillErr != nil {
+		common.SysError("fill reseller transferred quota failed: " + fillErr.Error())
+	}
 	return users, total, nil
 }
 
@@ -469,6 +474,10 @@ func SearchUsers(keyword string, group string, role *int, status *int, startIdx 
 		return nil, 0, err
 	}
 
+	// 转出额度只是列表显示的补充信息，查不到时照常返回用户列表
+	if fillErr := FillResellerTransferredQuota(users); fillErr != nil {
+		common.SysError("fill reseller transferred quota failed: " + fillErr.Error())
+	}
 	return users, total, nil
 }
 

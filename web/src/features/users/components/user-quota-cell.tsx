@@ -31,6 +31,8 @@ import { cn } from '@/lib/utils'
 type UserQuotaCellProps = {
   used: number
   remaining: number
+  /** Quota moved out to other users via reseller transfers or vouchers */
+  transferred?: number
 }
 
 function getQuotaProgressColor(percentage: number): string {
@@ -41,7 +43,8 @@ function getQuotaProgressColor(percentage: number): string {
 
 export function UserQuotaCell(props: UserQuotaCellProps) {
   const { t } = useTranslation()
-  const total = props.used + props.remaining
+  const transferred = props.transferred ?? 0
+  const total = props.used + props.remaining + transferred
   const percentage = total > 0 ? (props.remaining / total) * 100 : 0
   const formattedRemaining = formatQuota(props.remaining)
   const formattedTotal = formatQuota(total)
@@ -85,6 +88,11 @@ export function UserQuotaCell(props: UserQuotaCellProps) {
           <div>
             {t('Remaining:')} {formattedRemaining}
           </div>
+          {transferred > 0 && (
+            <div>
+              {t('Transferred out:')} {formatQuota(transferred)}
+            </div>
+          )}
           <div>
             {t('Total:')} {formattedTotal}
           </div>

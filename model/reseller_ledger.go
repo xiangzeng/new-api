@@ -258,3 +258,38 @@ func ReleaseDueResellerCommissionsBatch(ctx context.Context, cutoff int64, limit
 	}
 	return result, nil
 }
+
+// FillResellerTransferredQuota sets TransferredQuota on each user to
+// the quota that left its API wallet through the reseller ledger. Every debit
+// of an api_wallet line is outbound (customer transfer or voucher escrow);
+// inbound transfers, voucher redemptions and commission conversions are
+// credits, so they are not counted.
+func FillResellerTransferredQuota(users []*User) error {
+	if len(users) == 0 {
+		return nil
+	}
+	userIds := make([]int, 0, len(users))
+	for _, user := range users {
+		userIds = append(userIds, user.Id)
+	}
+	var rows []struct {
+		OwnerUserId int
+		Debited     int64
+	}
+	err := DB.Model(&ResellerLedgerLine{}).
+		Select("owner_user_id, SUM(delta_quota) AS debited").
+		Where("account = ? AND delta_quota < 0 AND owner_user_id IN ?", ResellerLedgerAccountAPIWallet, userIds).
+		Group("owner_user_id").
+		Scan(&rows).Error
+	if err != nil {
+		return err
+	}
+	transferred := make(map[int]int64, len(rows))
+	for _, row := range rows {
+		transferred[row.OwnerUserId] = -row.Debited
+	}
+	for _, user := range users {
+		user.TransferredQuota = transferred[user.Id]
+	}
+	return nil
+}

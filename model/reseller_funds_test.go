@@ -244,3 +244,34 @@ func TestVoucherEscrowRevealRedeemAndVoucherOnlyRollingLimit(t *testing.T) {
 	assert.NotContains(t, stored.CodeCiphertext, codes[0])
 	assert.NotEqual(t, codes[0], stored.CodeDigest)
 }
+
+func TestFillResellerTransferredQuotaCountsOnlyWalletOutflows(t *testing.T) {
+	db := setupResellerFundsTestDB(t)
+	reseller, _ := createResellerFundsUser(t, db, "outflow-reseller", 2_100_000_000)
+	customer, _ := createResellerFundsUser(t, db, "outflow-customer", 0)
+	bystander, _ := createResellerFundsUser(t, db, "outflow-bystander", 300)
+	binding := bindResellerFundsCustomer(t, db, reseller.Id, customer.Id)
+	_, err := SetResellerQuotaPassword(reseller.Id, "123456", 100)
+	require.NoError(t, err)
+
+	nonce, _, err := CreateResellerCustomerTransferPreview(reseller.Id, binding.Id, "", 100_000_000, 200)
+	require.NoError(t, err)
+	_, err = CommitResellerQuotaTransfer(reseller.Id, nonce, "123456", "outflow-transfer", ResellerTransferCommitExpectation{}, 201)
+	require.NoError(t, err)
+	_, codes, err := IssueResellerVoucherBatch(reseller.Id, 2, 1000, "outflow", "123456", "outflow-voucher", 202)
+	require.NoError(t, err)
+	_, err = RedeemResellerVoucher(codes[0], customer.Id, 203)
+	require.NoError(t, err)
+
+	users := []*User{{Id: reseller.Id}, {Id: customer.Id}, {Id: bystander.Id}}
+	require.NoError(t, FillResellerTransferredQuota(users))
+	// Transfer 100_000_000 plus two 500_000_000 vouchers escrowed at issue time;
+	// redeeming one does not change the issuer's outflow.
+	assert.EqualValues(t, 1_100_000_000, users[0].TransferredQuota)
+	// Received transfers and redeemed vouchers are inflows, not outflows.
+	assert.Zero(t, users[1].TransferredQuota)
+	assert.Zero(t, users[2].TransferredQuota)
+
+	require.NoError(t, db.First(&reseller, reseller.Id).Error)
+	assert.Equal(t, 2_100_000_000-1_100_000_000, reseller.Quota)
+}
