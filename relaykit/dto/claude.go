@@ -121,6 +121,53 @@ type ClaudeMessageSource struct {
 type ClaudeMessage struct {
 	Role    string `json:"role"`
 	Content any    `json:"content"`
+	// Extra keeps message-level fields the gateway does not model, so they reach the
+	// upstream unchanged. Claude Code sends mid-conversation system messages such as
+	// {"role":"system","content":[],"output_config":{"effort":"high"}}; dropping
+	// output_config leaves an empty system message that Anthropic rejects with
+	// "system content must contain at least one block".
+	Extra map[string]json.RawMessage `json:"-"`
+}
+
+func (c *ClaudeMessage) UnmarshalJSON(data []byte) error {
+	var fields map[string]json.RawMessage
+	if err := kitutil.Unmarshal(data, &fields); err != nil {
+		return err
+	}
+	var msg ClaudeMessage
+	if raw, ok := fields["role"]; ok {
+		if err := kitutil.Unmarshal(raw, &msg.Role); err != nil {
+			return fmt.Errorf("invalid message role: %w", err)
+		}
+		delete(fields, "role")
+	}
+	if raw, ok := fields["content"]; ok {
+		if err := kitutil.Unmarshal(raw, &msg.Content); err != nil {
+			return fmt.Errorf("invalid message content: %w", err)
+		}
+		delete(fields, "content")
+	}
+	if len(fields) > 0 {
+		msg.Extra = fields
+	}
+	*c = msg
+	return nil
+}
+
+func (c ClaudeMessage) MarshalJSON() ([]byte, error) {
+	if len(c.Extra) == 0 {
+		return kitutil.Marshal(struct {
+			Role    string `json:"role"`
+			Content any    `json:"content"`
+		}{c.Role, c.Content})
+	}
+	out := make(map[string]any, len(c.Extra)+2)
+	for k, v := range c.Extra {
+		out[k] = v
+	}
+	out["role"] = c.Role
+	out["content"] = c.Content
+	return kitutil.Marshal(out)
 }
 
 func (c *ClaudeMessage) IsStringContent() bool {
