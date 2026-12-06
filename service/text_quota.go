@@ -427,6 +427,9 @@ func PostTextConsumeQuota(ctx *gin.Context, relayInfo *relaycommon.RelayInfo, us
 	if usage == nil {
 		extraContent = append(extraContent, "上游无计费信息")
 	}
+	if relayInfo.EmptyCompletionRetries > 0 {
+		extraContent = append(extraContent, fmt.Sprintf("上游返回空响应 %d 次，已自动换线路重试（空响应不计费）", relayInfo.EmptyCompletionRetries))
+	}
 	if originUsage != nil {
 		ObserveChannelAffinityUsageCacheByRelayFormat(ctx, billingUsage, relayInfo.GetFinalRequestRelayFormat())
 	}
@@ -489,11 +492,21 @@ func PostTextConsumeQuota(ctx *gin.Context, relayInfo *relaycommon.RelayInfo, us
 	// 扫描器是 ReceivedResponseCount 的唯一写入方且总会装上 StreamStatus，所以
 	// StreamStatus 非空 + 计数为 0 = 扫描器确实跑过、上游什么也没给。用户没拿到任何内容，
 	// 本地估算出来的 prompt token 不该收钱。
+	// 空完成同理：上游吐了数据、甚至报了输入用量，但输出为 0，用户同样什么都没拿到，也不收钱。
+	// 按次计费的模型不按输出结算，不在此列。
 	if constant.ZeroResponseNoCharge && summary.Quota > 0 && summary.CompletionTokens == 0 &&
-		relayInfo.IsStream && relayInfo.StreamStatus != nil && relayInfo.ReceivedResponseCount == 0 {
-		extraContent = append(extraContent, fmt.Sprintf("上游零响应，未产生任何输出，本次不计费（原应扣 %s）", logger.LogQuota(summary.Quota)))
-		logger.LogWarn(ctx, fmt.Sprintf("zero response no charge: userId %d, channelId %d, model %s, waived quota %d, stream end reason %s",
-			relayInfo.UserId, relayInfo.ChannelId, summary.ModelName, summary.Quota, relayInfo.StreamStatus.EndReason))
+		relayInfo.IsStream && !relayInfo.PriceData.UsePrice {
+		zeroReason := "上游返回空响应（输出为 0）"
+		endReason := relaycommon.StreamEndReasonNone
+		if relayInfo.StreamStatus != nil {
+			endReason = relayInfo.StreamStatus.EndReason
+			if relayInfo.ReceivedResponseCount == 0 {
+				zeroReason = "上游零响应"
+			}
+		}
+		extraContent = append(extraContent, fmt.Sprintf("%s，未产生任何输出，本次不计费（原应扣 %s）", zeroReason, logger.LogQuota(summary.Quota)))
+		logger.LogWarn(ctx, fmt.Sprintf("zero response no charge: userId %d, channelId %d, model %s, waived quota %d, received %d, stream end reason %s",
+			relayInfo.UserId, relayInfo.ChannelId, summary.ModelName, summary.Quota, relayInfo.ReceivedResponseCount, endReason))
 		summary.Quota = 0
 		zeroResponseWaived = true
 		SetResellerActualQuota(relayInfo, 0, 0)

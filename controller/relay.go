@@ -103,6 +103,11 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
 			logger.LogError(c, fmt.Sprintf("relay error: %s", common.LocalLogPreview(newAPIError.Error())))
 			// 流式响应已开始写出时禁止再写 JSON 错误体，避免污染已发送的响应
 			if c.Writer.Written() {
+				// 所有渠道都是空完成：客户端只收到过保活 ping，补一个 SSE 错误事件，免得它当成正常结束的空回答
+				if newAPIError.GetErrorCode() == types.ErrorCodeEmptyResponse && relayFormat == types.RelayFormatOpenAI {
+					newAPIError.SetMessage(common.MessageWithRequestId(newAPIError.Error(), requestId))
+					_ = helper.ObjectData(c, gin.H{"error": newAPIError.ToOpenAIError()})
+				}
 				return
 			}
 			newAPIError.SetMessage(common.MessageWithRequestId(newAPIError.Error(), requestId))
@@ -293,8 +298,15 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
 		// 请求级排除：本次请求内不再重选已失败的渠道
 		retryParam.AddExcludedChannel(channel.Id)
 
-		// 流已开始写出则不再重试，避免在已发送内容之后追加新响应
-		if c.Writer.Written() {
+		// 上游空完成：处理器把上游块全部扣下了，客户端只收到过保活 ping，可以在同一个流上换渠道重放。
+		// 客户端已经断开就没必要再试。
+		if relayInfo.UpstreamEmptyCompletion {
+			if c.Request.Context().Err() != nil {
+				break
+			}
+			relayInfo.ResetAfterEmptyCompletion()
+		} else if c.Writer.Written() {
+			// 流已开始写出则不再重试，避免在已发送内容之后追加新响应
 			break
 		}
 

@@ -179,6 +179,15 @@ type RelayInfo struct {
 
 	StreamStatus *StreamStatus
 
+	// UpstreamEmptyCompletion is set by a stream handler that withheld every
+	// upstream chunk and found the stream ended without any output. The client
+	// has only seen keep-alive pings, so the request can be replayed on another
+	// channel without duplicating anything already sent.
+	UpstreamEmptyCompletion bool
+	// EmptyCompletionRetries counts attempts in this request that ended as an
+	// upstream empty completion and were retried on another channel.
+	EmptyCompletionRetries int
+
 	// convOptions caches the converter settings snapshot (see ConvOptions).
 	convOptions *convmeta.Options
 
@@ -859,6 +868,19 @@ func (info *RelayInfo) SetFirstResponseTime() {
 
 func (info *RelayInfo) HasSendResponse() bool {
 	return info.FirstResponseTime.After(info.StartTime)
+}
+
+// ResetAfterEmptyCompletion clears the per-attempt stream state of an attempt
+// that ended as an upstream empty completion, so the next channel is judged
+// (first response, received/sent counts, stream end) on its own.
+func (info *RelayInfo) ResetAfterEmptyCompletion() {
+	info.FirstResponseTime = time.Time{}
+	info.isFirstResponse = true
+	info.ReceivedResponseCount = 0
+	info.SendResponseCount = 0
+	info.StreamStatus = nil
+	info.UpstreamEmptyCompletion = false
+	info.EmptyCompletionRetries++
 }
 
 type TaskRelayInfo struct {

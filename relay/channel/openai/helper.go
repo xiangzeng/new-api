@@ -107,6 +107,20 @@ func ProcessStreamResponse(streamResponse dto.ChatCompletionsStreamResponse, res
 	return nil
 }
 
+// isUpstreamEmptyCompletion 判定一个「没有任何可识别输出」的流是否算上游空完成（可换渠道重试）：
+// 扫描器跑过、不是客户端断开 / 内部异常导致的结束，且上游没报用量或报的输出 token 为 0。
+// 上游报了非 0 输出（例如本地不认识的输出字段）时不算，按常规流程收尾，避免误吞内容。
+func isUpstreamEmptyCompletion(status *relaycommon.StreamStatus, usage *dto.Usage, containStreamUsage bool) bool {
+	if status == nil {
+		return false
+	}
+	switch status.EndReason {
+	case relaycommon.StreamEndReasonClientGone, relaycommon.StreamEndReasonPingFail, relaycommon.StreamEndReasonPanic:
+		return false
+	}
+	return !containStreamUsage || usage == nil || usage.CompletionTokens == 0
+}
+
 func processTokenData(relayMode int, data string, responseTextBuilder *strings.Builder, toolCount *int) error {
 	switch relayMode {
 	case relayconstant.RelayModeChatCompletions:

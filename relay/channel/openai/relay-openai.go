@@ -11,6 +11,7 @@ import (
 	"github.com/QuantumNous/new-api/logger"
 	"github.com/QuantumNous/new-api/relay/channel/openrouter"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
+	relayconstant "github.com/QuantumNous/new-api/relay/constant"
 	"github.com/QuantumNous/new-api/relay/helper"
 	"github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/QuantumNous/new-api/relaykit/relayconvert"
@@ -125,11 +126,27 @@ func OaiStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http.Re
 	// 检查是否为音频模型
 	isAudioModel := strings.Contains(strings.ToLower(model), "audio")
 
+	// 空完成换渠道重试：OpenAI chat 流在出现第一段输出（正文 / 推理 / 工具调用）之前，
+	// 上游发来的块（空 role 块、用量块等）先暂存不发给客户端，客户端这段时间只收到保活 ping。
+	// 若上游直到收尾都没有任何输出，就整段丢弃并返回空完成错误，由重试循环换下一个渠道。
+	withholdUntilOutput := info.RelayFormat == types.RelayFormatOpenAI && info.RelayMode == relayconstant.RelayModeChatCompletions
+	outputSeen := false
+	var withheldData []string
+	sendStreamChunk := func(data string, sr *helper.StreamResult) {
+		if err := HandleStreamFormat(c, info, data, info.ChannelSetting.ForceFormat, info.ChannelSetting.ThinkingToContent); err != nil {
+			common.SysLog("error handling stream format: " + err.Error())
+			if sr != nil {
+				sr.Error(err)
+			}
+		}
+	}
+
 	helper.StreamScannerHandler(c, resp, info, func(data string, sr *helper.StreamResult) {
 		if lastStreamData != "" {
-			if err := HandleStreamFormat(c, info, lastStreamData, info.ChannelSetting.ForceFormat, info.ChannelSetting.ThinkingToContent); err != nil {
-				common.SysLog("error handling stream format: " + err.Error())
-				sr.Error(err)
+			if withholdUntilOutput && !outputSeen {
+				withheldData = append(withheldData, lastStreamData)
+			} else {
+				sendStreamChunk(lastStreamData, sr)
 			}
 		}
 		if len(data) > 0 {
@@ -143,6 +160,14 @@ func OaiStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http.Re
 			if err := processTokenData(info.RelayMode, data, &responseTextBuilder, &toolCount); err != nil {
 				logger.LogError(c, "error processing stream token data: "+err.Error())
 				sr.Error(err)
+			}
+			if withholdUntilOutput && !outputSeen && (responseTextBuilder.Len() > 0 || toolCount > 0) {
+				// 第一段输出到了：按原顺序补发暂存块，当前块仍留作 lastStreamData 下一轮再发
+				outputSeen = true
+				for _, held := range withheldData {
+					sendStreamChunk(held, sr)
+				}
+				withheldData = nil
 			}
 		}
 	})
@@ -170,6 +195,19 @@ func OaiStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http.Re
 	if err := handleLastResponse(lastStreamData, &responseId, &createAt, &systemFingerprint, &model, &usage,
 		&containStreamUsage, info, &shouldSendLastResp); err != nil {
 		logger.LogError(c, fmt.Sprintf("error handling last response: %s, lastStreamData: [%s]", err.Error(), lastStreamData))
+	}
+
+	if withholdUntilOutput && !outputSeen {
+		if isUpstreamEmptyCompletion(info.StreamStatus, usage, containStreamUsage) {
+			info.UpstreamEmptyCompletion = true
+			logger.LogWarn(c, fmt.Sprintf("upstream empty completion: channel #%d, model %s, withheld %d chunks, stream end %s",
+				info.ChannelId, info.UpstreamModelName, len(withheldData), info.StreamStatus.EndReason))
+			return nil, types.NewOpenAIError(fmt.Errorf("上游返回空响应（未产生任何输出），本次不计费"), types.ErrorCodeEmptyResponse, http.StatusBadGateway)
+		}
+		// 客户端已断开，或上游报了输出但不是可识别的正文：照原样补发，后续按常规流程收尾计费
+		for _, held := range withheldData {
+			sendStreamChunk(held, nil)
+		}
 	}
 
 	if info.RelayFormat == types.RelayFormatOpenAI {
