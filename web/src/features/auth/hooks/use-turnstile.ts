@@ -17,7 +17,7 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 For commercial licensing, please contact support@quantumnous.com
 */
 import i18next from 'i18next'
-import { useState } from 'react'
+import { useCallback, useState } from 'react'
 import { toast } from 'sonner'
 
 import { useStatus } from '@/hooks/use-status'
@@ -28,6 +28,8 @@ import { useStatus } from '@/hooks/use-status'
 export function useTurnstile() {
   const { status } = useStatus()
   const [turnstileToken, setTurnstileToken] = useState('')
+  // token 只能用一次：每次提交后换 key 重新挂载组件，拿新 token
+  const [turnstileWidgetKey, setTurnstileWidgetKey] = useState(0)
 
   const isTurnstileEnabled = !!(
     status?.turnstile_check && status?.turnstile_site_key
@@ -47,8 +49,18 @@ export function useTurnstile() {
     return true
   }
 
+  const resetTurnstile = useCallback(() => {
+    setTurnstileToken('')
+    setTurnstileWidgetKey((k) => k + 1)
+  }, [])
+
+  const clearTurnstileToken = useCallback(() => setTurnstileToken(''), [])
+
   return {
     isTurnstileEnabled,
+    turnstileWidgetKey,
+    resetTurnstile,
+    clearTurnstileToken,
     turnstileSiteKey,
     turnstileToken,
     setTurnstileToken,

@@ -118,6 +118,14 @@ var WeChatAccountQRCodeImageURL = ""
 var TurnstileSiteKey = ""
 var TurnstileSecretKey = ""
 
+// 人机验证服务商：turnstile（Cloudflare）或 cap（自托管 capd）。总开关仍是 TurnstileCheckEnabled
+var CaptchaProvider = "turnstile"
+
+// capd 对外地址（浏览器和后端共用），形如 https://longjinapi.com/cap/ ；组件地址为 <CapEndpoint><CapSiteKey>/
+var CapEndpoint = ""
+var CapSiteKey = ""
+var CapSecretKey = ""
+
 var TelegramBotToken = ""
 var TelegramBotName = ""
 

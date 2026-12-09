@@ -10,6 +10,7 @@ import (
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/i18n"
+	"github.com/QuantumNous/new-api/middleware"
 	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/service"
 	"github.com/QuantumNous/new-api/setting"
@@ -210,12 +211,34 @@ func UpdateOption(c *gin.Context) {
 			return
 		}
 	case "TurnstileCheckEnabled":
-		if option.Value == "true" && common.TurnstileSiteKey == "" {
+		if option.Value == "true" && middleware.CaptchaPublicSiteKey() == "" {
 			c.JSON(http.StatusOK, gin.H{
 				"success": false,
-				"message": "无法启用 Turnstile 校验，请先填入 Turnstile 校验相关配置信息！",
+				"message": "无法启用人机验证，请先填入当前服务商（Turnstile / Cap）的 Site Key 等配置信息！",
 			})
 
+			return
+		}
+	case "CaptchaProvider":
+		if option.Value != middleware.CaptchaProviderTurnstile && option.Value != middleware.CaptchaProviderCap {
+			c.JSON(http.StatusOK, gin.H{
+				"success": false,
+				"message": "人机验证服务商只能是 turnstile 或 cap",
+			})
+			return
+		}
+		if option.Value == middleware.CaptchaProviderCap && (strings.TrimSpace(common.CapEndpoint) == "" || strings.TrimSpace(common.CapSiteKey) == "" || common.CapSecretKey == "") {
+			c.JSON(http.StatusOK, gin.H{
+				"success": false,
+				"message": "切换到 Cap 前，请先填入 Cap 地址、Site Key 和 Secret Key！",
+			})
+			return
+		}
+		if option.Value == middleware.CaptchaProviderTurnstile && common.TurnstileCheckEnabled && common.TurnstileSiteKey == "" {
+			c.JSON(http.StatusOK, gin.H{
+				"success": false,
+				"message": "切回 Turnstile 前，请先填入 Turnstile Site Key！",
+			})
 			return
 		}
 	case "TelegramOAuthEnabled":

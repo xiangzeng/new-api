@@ -1,5 +1,16 @@
 {
   "translation": {
+    "Enable human verification": "啟用人機驗證",
+    "Protect login, registration, password reset and email codes with Cloudflare Turnstile or self-hosted Cap": "用 Cloudflare Turnstile 或自託管的 Cap 保護登入、註冊、重設密碼和寄送信箱驗證碼",
+    "Verification provider": "人機驗證服務商",
+    "Cap (self-hosted)": "Cap（自託管）",
+    "Switching only takes effect after the selected provider is configured. Key fields are never shown; leave them empty to keep the saved value.": "切換前要先填好對應服務商的設定。密鑰類欄位儲存後不再顯示，留空表示不修改。",
+    "Cap endpoint": "Cap 位址",
+    "Public base URL of the capd server, used by both browsers and this server": "capd 的公網位址，瀏覽器和本伺服器都用它，例如 https://本站網域/cap/",
+    "Cap site key": "Cap Site Key",
+    "Cap secret key": "Cap Secret Key",
+    "Turnstile site key": "Turnstile Site Key",
+    "Turnstile secret key": "Turnstile Secret Key",
     "360": "360",
     "1000": "1000",
     "10000": "10000",

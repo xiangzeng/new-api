@@ -32,6 +32,14 @@ import {
   FormMessage,
 } from '@/components/ui/form'
 import { Input } from '@/components/ui/input'
+import {
+  Select,
+  SelectContent,
+  SelectGroup,
+  SelectItem,
+  SelectTrigger,
+  SelectValue,
+} from '@/components/ui/select'
 import { Switch } from '@/components/ui/switch'
 
 import {
@@ -47,7 +55,22 @@ const botProtectionSchema = z.object({
   TurnstileCheckEnabled: z.boolean(),
   TurnstileSiteKey: z.string().optional(),
   TurnstileSecretKey: z.string().optional(),
+  CaptchaProvider: z.enum(['turnstile', 'cap']),
+  CapEndpoint: z.string().optional(),
+  CapSiteKey: z.string().optional(),
+  CapSecretKey: z.string().optional(),
 })
+
+// 后端按顺序校验：先存各服务商的配置，再切服务商，最后开关
+const SAVE_ORDER: (keyof z.infer<typeof botProtectionSchema>)[] = [
+  'CapEndpoint',
+  'CapSiteKey',
+  'CapSecretKey',
+  'TurnstileSiteKey',
+  'TurnstileSecretKey',
+  'CaptchaProvider',
+  'TurnstileCheckEnabled',
+]
 
 type BotProtectionFormValues = z.infer<typeof botProtectionSchema>
 
@@ -71,13 +94,19 @@ export function BotProtectionSection({
   }, [defaultValues, form])
 
   const onSubmit = async (data: BotProtectionFormValues) => {
-    const updates = Object.entries(data).filter(
-      ([key, value]) =>
-        value !== defaultValues[key as keyof BotProtectionFormValues]
+    const updates = SAVE_ORDER.filter(
+      (key) =>
+        data[key] !== defaultValues[key] &&
+        // 密钥类字段后台读不回来（显示为空），留空表示不修改
+        !(
+          typeof data[key] === 'string' &&
+          data[key] === '' &&
+          /(Key|Secret)$/.test(key)
+        )
     )
 
-    for (const [key, value] of updates) {
-      await updateOption.mutateAsync({ key, value: value ?? '' })
+    for (const key of updates) {
+      await updateOption.mutateAsync({ key, value: data[key] ?? '' })
     }
   }
 
@@ -95,10 +124,10 @@ export function BotProtectionSection({
             render={({ field }) => (
               <SettingsSwitchItem>
                 <SettingsSwitchContent>
-                  <FormLabel>{t('Enable Turnstile')}</FormLabel>
+                  <FormLabel>{t('Enable human verification')}</FormLabel>
                   <FormDescription>
                     {t(
-                      'Protect login and registration with Cloudflare Turnstile'
+                      'Protect login, registration, password reset and email codes with Cloudflare Turnstile or self-hosted Cap'
                     )}
                   </FormDescription>
                 </SettingsSwitchContent>
@@ -114,10 +143,105 @@ export function BotProtectionSection({
 
           <FormField
             control={form.control}
+            name='CaptchaProvider'
+            render={({ field }) => (
+              <FormItem>
+                <FormLabel>{t('Verification provider')}</FormLabel>
+                <FormControl>
+                  <Select
+                    items={[
+                      { value: 'turnstile', label: 'Cloudflare Turnstile' },
+                      { value: 'cap', label: t('Cap (self-hosted)') },
+                    ]}
+                    value={field.value}
+                    onValueChange={field.onChange}
+                  >
+                    <SelectTrigger>
+                      <SelectValue />
+                    </SelectTrigger>
+                    <SelectContent alignItemWithTrigger={false}>
+                      <SelectGroup>
+                        <SelectItem value='turnstile'>
+                          Cloudflare Turnstile
+                        </SelectItem>
+                        <SelectItem value='cap'>
+                          {t('Cap (self-hosted)')}
+                        </SelectItem>
+                      </SelectGroup>
+                    </SelectContent>
+                  </Select>
+                </FormControl>
+                <FormDescription>
+                  {t(
+                    'Switching only takes effect after the selected provider is configured. Key fields are never shown; leave them empty to keep the saved value.'
+                  )}
+                </FormDescription>
+                <FormMessage />
+              </FormItem>
+            )}
+          />
+
+          <FormField
+            control={form.control}
+            name='CapEndpoint'
+            render={({ field }) => (
+              <FormItem>
+                <FormLabel>{t('Cap endpoint')}</FormLabel>
+                <FormControl>
+                  <Input
+                    placeholder='https://example.com/cap/'
+                    autoComplete='off'
+                    {...field}
+                  />
+                </FormControl>
+                <FormDescription>
+                  {t(
+                    'Public base URL of the capd server, used by both browsers and this server'
+                  )}
+                </FormDescription>
+                <FormMessage />
+              </FormItem>
+            )}
+          />
+
+          <FormField
+            control={form.control}
+            name='CapSiteKey'
+            render={({ field }) => (
+              <FormItem>
+                <FormLabel>{t('Cap site key')}</FormLabel>
+                <FormControl>
+                  <Input autoComplete='off' {...field} />
+                </FormControl>
+                <FormMessage />
+              </FormItem>
+            )}
+          />
+
+          <FormField
+            control={form.control}
+            name='CapSecretKey'
+            render={({ field }) => (
+              <FormItem>
+                <FormLabel>{t('Cap secret key')}</FormLabel>
+                <FormControl>
+                  <Input
+                    type='password'
+                    autoComplete='new-password'
+                    {...field}
+                  />
+                </FormControl>
+                <FormMessage />
+              </FormItem>
+            )}
+          />
+
+          <FormField
+            control={form.control}
             name='TurnstileSiteKey'
             render={({ field }) => (
               <FormItem>
-                <FormLabel>{t('Site Key')}</FormLabel>
+                <FormLabel>{t('Turnstile site key')}</FormLabel>
                 <FormControl>
                   <Input
                     placeholder={t('Your Turnstile site key')}
@@ -135,7 +259,7 @@ export function BotProtectionSection({
             name='TurnstileSecretKey'
             render={({ field }) => (
               <FormItem>
-                <FormLabel>{t('Secret Key')}</FormLabel>
+                <FormLabel>{t('Turnstile secret key')}</FormLabel>
                 <FormControl>
                   <Input
                     type='password'

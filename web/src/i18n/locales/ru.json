@@ -1,5 +1,16 @@
 {
   "translation": {
+    "Enable human verification": "Enable human verification",
+    "Protect login, registration, password reset and email codes with Cloudflare Turnstile or self-hosted Cap": "Protect login, registration, password reset and email codes with Cloudflare Turnstile or self-hosted Cap",
+    "Verification provider": "Verification provider",
+    "Cap (self-hosted)": "Cap (self-hosted)",
+    "Switching only takes effect after the selected provider is configured. Key fields are never shown; leave them empty to keep the saved value.": "Switching only takes effect after the selected provider is configured. Key fields are never shown; leave them empty to keep the saved value.",
+    "Cap endpoint": "Cap endpoint",
+    "Public base URL of the capd server, used by both browsers and this server": "Public base URL of the capd server, used by both browsers and this server",
+    "Cap site key": "Cap site key",
+    "Cap secret key": "Cap secret key",
+    "Turnstile site key": "Turnstile site key",
+    "Turnstile secret key": "Turnstile secret key",
     "360": "360",
     "1000": "1000",
     "10000": "10000",

@@ -57,6 +57,9 @@ export function ForgotPasswordForm({
     turnstileToken,
     setTurnstileToken,
     validateTurnstile,
+    turnstileWidgetKey,
+    resetTurnstile,
+    clearTurnstileToken,
   } = useTurnstile()
   const {
     secondsLeft,
@@ -87,6 +90,7 @@ export function ForgotPasswordForm({
       // Errors are handled by global interceptor
     } finally {
       setIsLoading(false)
+      resetTurnstile()
     }
   }
 
@@ -125,8 +129,10 @@ export function ForgotPasswordForm({
         {isTurnstileEnabled && (
           <div className='mt-2'>
             <Turnstile
+              key={turnstileWidgetKey}
               siteKey={turnstileSiteKey}
               onVerify={setTurnstileToken}
+              onExpire={clearTurnstileToken}
             />
           </div>
         )}

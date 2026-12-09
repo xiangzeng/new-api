@@ -71,7 +71,9 @@ func GetStatus(c *gin.Context) {
 		"wechat_login":                common.WeChatAuthEnabled,
 		"server_address":              system_setting.ServerAddress,
 		"turnstile_check":             common.TurnstileCheckEnabled,
-		"turnstile_site_key":          common.TurnstileSiteKey,
+		"turnstile_site_key":          middleware.CaptchaPublicSiteKey(), // 按当前服务商给 Turnstile 或 Cap 的 site key
+		"captcha_provider":            common.CaptchaProvider,
+		"cap_endpoint":                middleware.CaptchaPublicCapEndpoint(),
 		"docs_link":                   operation_setting.GetGeneralSetting().DocsLink,
 		"quota_per_unit":              common.QuotaPerUnit,
 		// 兼容旧前端：保留 display_in_currency，同时提供新的 quota_display_type
