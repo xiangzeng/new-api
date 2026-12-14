@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/QuantumNous/new-api/common"
+	"github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/i18n"
 	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/pkg/usageanomaly"
@@ -114,6 +115,48 @@ func TestAntiDistillRollingUserWindow(t *testing.T) {
 	assert.Len(t, events, 1)
 	srv.SetTime(start.Add(60 * time.Second))
 	require.Nil(t, cfg.check(c, types.RelayFormatOpenAIResponses, req, record))
+}
+
+func TestAntiDistillRejectionMessage(t *testing.T) {
+	_, c, cfg := distillFixture(t)
+	cfg.rpm = 1
+	c.Set(common.RequestIdKey, "req-123")
+	body := []byte(`{"model":"m","messages":[{"role":"user","content":"hi"}]}`)
+	record := func(usageanomaly.Finding) {}
+	require.Nil(t, cfg.check(c, types.RelayFormatOpenAI, body, record))
+	for _, tc := range []struct {
+		format                        types.RelayFormat
+		tokenGroup, userGroup, zh, en string
+	}{
+		{types.RelayFormatOpenAI, "batch", "default", "当前分组「batch」不支持蒸馏请求", `not supported in group "batch"`},
+		{types.RelayFormatClaude, "", "default", "当前分组「default」不支持蒸馏请求", `not supported in group "default"`},
+		{types.RelayFormatOpenAI, "", "", "当前分组不支持蒸馏请求", "not supported in this group"},
+		{types.RelayFormatClaude, "", "", "当前分组不支持蒸馏请求", "not supported in this group"},
+	} {
+		common.SetContextKey(c, constant.ContextKeyTokenGroup, tc.tokenGroup)
+		common.SetContextKey(c, constant.ContextKeyUserGroup, tc.userGroup)
+		err := cfg.check(c, tc.format, body, record)
+		require.NotNil(t, err)
+		assert.Equal(t, http.StatusForbidden, err.StatusCode)
+		var msg string
+		if tc.format == types.RelayFormatClaude {
+			e := err.ToClaudeError()
+			assert.Equal(t, "permission_error", e.Type)
+			msg = e.Message
+		} else {
+			e := err.ToOpenAIError()
+			assert.Equal(t, "distillation_rejected", e.Type)
+			assert.Equal(t, "distillation_not_allowed", e.Code)
+			msg = e.Message
+		}
+		assert.True(t, strings.HasPrefix(msg, "[反蒸馏拦截] "+tc.zh), msg)
+		assert.Contains(t, msg, tc.en)
+		assert.Contains(t, msg, "not billed")
+		assert.True(t, strings.HasSuffix(msg, " (request id: req-123)"), msg)
+		for _, detail := range []string{"单轮", "非流式", "无工具", "single-turn", "non-streaming", "50", "60", "1024"} {
+			assert.NotContains(t, msg, detail)
+		}
+	}
 }
 
 func TestAntiDistillUserLogCooldown(t *testing.T) {

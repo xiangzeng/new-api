@@ -51,15 +51,10 @@ func AntiDistill() gin.HandlerFunc {
 			c.Next()
 			return
 		}
-		requestID := c.GetString(common.RequestIdKey)
 		if format == types.RelayFormatClaude {
-			e := rejection.ToClaudeError()
-			e.Message = common.MessageWithRequestId(e.Message, requestID)
-			c.AbortWithStatusJSON(rejection.StatusCode, gin.H{"type": "error", "error": e})
+			c.AbortWithStatusJSON(rejection.StatusCode, gin.H{"type": "error", "error": rejection.ToClaudeError()})
 		} else {
-			e := rejection.ToOpenAIError()
-			e.Message = common.MessageWithRequestId(e.Message, requestID)
-			c.AbortWithStatusJSON(rejection.StatusCode, gin.H{"error": e})
+			c.AbortWithStatusJSON(rejection.StatusCode, gin.H{"error": rejection.ToOpenAIError()})
 		}
 	}
 }

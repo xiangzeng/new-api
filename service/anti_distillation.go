@@ -2,7 +2,6 @@ package service
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"net/http"
 	"os"
@@ -148,11 +147,25 @@ func (cfg antiDistillConfig) check(c *gin.Context, format types.RelayFormat, bod
 	if cfg.mode == "observe" {
 		return nil
 	}
-	msg := i18n.Translate(i18n.LangZhCN, i18n.MsgAntiDistillRejected) + " / " + i18n.Translate(i18n.LangEn, i18n.MsgAntiDistillRejected)
+	// TokenAuth 已确定使用分组；选渠前保留 auto，不解析实际落点。
+	group := common.GetContextKeyString(c, constant.ContextKeyUsingGroup)
+	if group == "" {
+		group = common.GetContextKeyString(c, constant.ContextKeyTokenGroup)
+	}
+	if group == "" {
+		group = common.GetContextKeyString(c, constant.ContextKeyUserGroup)
+	}
+	args := map[string]any{"Group": group}
+	msg := i18n.Translate(i18n.LangZhCN, i18n.MsgAntiDistillRejected, args) + " / " + i18n.Translate(i18n.LangEn, i18n.MsgAntiDistillRejected, args)
+	if id := c.GetString(common.RequestIdKey); id != "" {
+		msg = common.MessageWithRequestId(msg, id)
+	}
 	if format == types.RelayFormatClaude {
 		return types.WithClaudeError(types.ClaudeError{Type: "permission_error", Message: msg}, http.StatusForbidden, types.ErrOptionWithSkipRetry())
 	}
-	return types.NewOpenAIError(errors.New(msg), "anti_distill", http.StatusForbidden, types.ErrOptionWithSkipRetry())
+	return types.WithOpenAIError(types.OpenAIError{
+		Type: "distillation_rejected", Code: "distillation_not_allowed", Message: msg,
+	}, http.StatusForbidden, types.ErrOptionWithSkipRetry())
 }
 
 func enqueueDistillFinding(f usageanomaly.Finding) {

@@ -8,6 +8,7 @@ import (
 	"testing"
 
 	"github.com/QuantumNous/new-api/common"
+	"github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/i18n"
 	"github.com/alicebob/miniredis/v2"
 	"github.com/gin-gonic/gin"
@@ -33,6 +34,8 @@ func TestAntiDistillBeforeDistribution(t *testing.T) {
 	router.Use(BodyStorageCleanup(), func(c *gin.Context) {
 		c.Set("id", 89)
 		c.Set("token_id", 88)
+		common.SetContextKey(c, constant.ContextKeyUsingGroup, "auto")
+		common.SetContextKey(c, constant.ContextKeyUserGroup, "default")
 		c.Set(common.RequestIdKey, "req-123")
 		c.Next()
 	}, AntiDistill())
@@ -96,14 +99,20 @@ func TestAntiDistillBeforeDistribution(t *testing.T) {
 			Error struct{ Type, Code, Message string } `json:"error"`
 		}
 		require.NoError(t, common.Unmarshal(w.Body.Bytes(), &response))
-		assert.Contains(t, response.Error.Message, "疑似模型蒸馏")
-		assert.Contains(t, response.Error.Message, "suspected model distillation")
-		assert.Contains(t, response.Error.Message, "request id: req-123")
+		msg := response.Error.Message
+		assert.True(t, strings.HasPrefix(msg, "[反蒸馏拦截] 当前分组「auto」不支持蒸馏请求"), msg)
+		assert.Contains(t, msg, "本次请求已拒绝且不计费")
+		assert.Contains(t, msg, ` / [Anti-distillation] Distillation requests are not supported in group "auto"`)
+		assert.Contains(t, msg, "not billed")
+		assert.True(t, strings.HasSuffix(msg, " (request id: req-123)"), msg)
+		assert.Equal(t, 1, strings.Count(msg, "request id:"))
 		if tc.path == "/v1/messages" {
 			assert.Equal(t, "error", response.Type)
 			assert.Equal(t, "permission_error", response.Error.Type)
+			assert.Empty(t, response.Error.Code)
 		} else {
-			assert.Equal(t, "anti_distill", response.Error.Code)
+			assert.Equal(t, "distillation_rejected", response.Error.Type)
+			assert.Equal(t, "distillation_not_allowed", response.Error.Code)
 			assert.Empty(t, response.Type)
 		}
 	}

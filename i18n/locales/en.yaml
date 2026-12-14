@@ -263,7 +263,7 @@ common.uuid_duplicate: "Please retry, the system generated a duplicate UUID!"
 common.invalid_input: "Invalid input"
 
 # Distributor messages
-relay.anti_distill_rejected: "Request rejected: suspected model distillation (high-rate single-turn batch requests)."
+relay.anti_distill_rejected: '[Anti-distillation] Distillation requests are not supported in {{if .Group}}group "{{.Group}}"{{else}}this group{{end}}: high-rate distillation-style batch requests were detected from this account, so this request was rejected and not billed. Contact the administrator if this is legitimate batch usage.'
 distributor.invalid_request: "Invalid request: {{.Error}}"
 distributor.invalid_channel_id: "Invalid channel ID"
 distributor.channel_disabled: "This channel has been disabled; {{.Detail}}"
