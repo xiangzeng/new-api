@@ -313,6 +313,7 @@ const (
 
 // Distributor related messages
 const (
+	MsgAntiDistillRejected                = "relay.anti_distill_rejected"
 	MsgDistributorInvalidRequest          = "distributor.invalid_request"
 	MsgDistributorInvalidChannelId        = "distributor.invalid_channel_id"
 	MsgDistributorChannelDisabled         = "distributor.channel_disabled"

@@ -58,8 +58,33 @@ func CountUsageAnomalyEvents() (int64, error) {
 
 // InsertUsageAnomalyEventIfAbsent 按 DedupeKey 插入；已存在时返回 false。
 func InsertUsageAnomalyEventIfAbsent(ev *UsageAnomalyEvent) (bool, error) {
+	if ev.Rule != string(usageanomaly.RuleAntiDistill) {
+		return insertUsageAnomalyEvent(DB, ev)
+	}
+	// 两地 Redis 独立，按用户锁串行化首次写入，避免跨节点或跨整十分钟边界重复告警。
+	var inserted bool
+	err := DB.Transaction(func(tx *gorm.DB) error {
+		var user User
+		if err := lockForUpdate(tx).Select("id").First(&user, ev.UserId).Error; err != nil {
+			return err
+		}
+		var recent UsageAnomalyEvent
+		err := tx.Select("id").Where("user_id = ? AND rule = ? AND created_at > ?", ev.UserId, ev.Rule, common.GetTimestamp()-600).Take(&recent).Error
+		if err == nil {
+			return nil
+		}
+		if !errors.Is(err, gorm.ErrRecordNotFound) {
+			return err
+		}
+		inserted, err = insertUsageAnomalyEvent(tx, ev)
+		return err
+	})
+	return inserted && err == nil, err
+}
+
+func insertUsageAnomalyEvent(db *gorm.DB, ev *UsageAnomalyEvent) (bool, error) {
 	var existing UsageAnomalyEvent
-	err := DB.Select("id").Where("dedupe_key = ?", ev.DedupeKey).First(&existing).Error
+	err := db.Select("id").Where("dedupe_key = ?", ev.DedupeKey).First(&existing).Error
 	if err == nil {
 		return false, nil
 	}
@@ -67,7 +92,7 @@ func InsertUsageAnomalyEventIfAbsent(ev *UsageAnomalyEvent) (bool, error) {
 		return false, err
 	}
 	ev.CreatedAt = common.GetTimestamp()
-	if err := DB.Create(ev).Error; err != nil {
+	if err := db.Create(ev).Error; err != nil {
 		return false, err
 	}
 	return true, nil

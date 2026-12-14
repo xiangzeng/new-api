@@ -65,6 +65,7 @@ var usageAnomalyRuleLabels = map[usageanomaly.Rule]string{
 	usageanomaly.RuleTakeover:     "疑似盗用（用量异常 + 换人迹象）",
 	usageanomaly.RuleRPMSpike:     "RPM 暴涨",
 	usageanomaly.RuleDistillLike:  "请求像蒸馏",
+	usageanomaly.RuleAntiDistill:  "蒸馏式请求超限",
 	usageanomaly.RuleDailySpike:   "当日多花",
 	usageanomaly.RuleWindowSpike:  "短时用量突增",
 	usageanomaly.RuleModelShift:   "模型结构突变",
@@ -369,7 +370,9 @@ func (m *usageAnomalyMonitor) persistAndNotify(now time.Time, findings []usagean
 		if !inserted {
 			continue
 		}
-		common.SysLog(fmt.Sprintf("usage anomaly [%s] %s %s: %s", f.Severity, f.Rule, f.Username, f.Summary))
+		if f.Rule != usageanomaly.RuleAntiDistill { // 反蒸馏已在请求侧按用户限频记录。
+			common.SysLog(fmt.Sprintf("usage anomaly [%s] %s %s: %s", f.Severity, f.Rule, f.Username, f.Summary))
+		}
 
 		status := model.UsageAnomalyNotifyPending
 		switch {

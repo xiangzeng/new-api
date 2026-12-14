@@ -79,6 +79,7 @@ const (
 	RuleKeyView     Rule = "key_view_after_new_ip"
 	RuleRPMSpike    Rule = "rpm_spike"
 	RuleDistillLike Rule = "distill_like"
+	RuleAntiDistill Rule = "anti_distill"
 	// RuleTakeover 用量异常（多花 / RPM 暴涨）与换人迹象同时出现，疑似账号或 Key 被盗用。
 	RuleTakeover Rule = "takeover"
 	// RuleConfigChange 有人改了监测规则。固定 critical、必推，不受任何配置影响：

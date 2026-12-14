@@ -264,6 +264,7 @@ common.uuid_duplicate: "请重试，系统生成的 UUID 竟然重复了！"
 common.invalid_input: "输入不合法"
 
 # Distributor messages
+relay.anti_distill_rejected: "检测到疑似模型蒸馏的批量请求，已拒绝"
 distributor.invalid_request: "无效的请求，{{.Error}}"
 distributor.invalid_channel_id: "无效的渠道 Id"
 distributor.channel_disabled: "该渠道已被禁用；{{.Detail}}"
