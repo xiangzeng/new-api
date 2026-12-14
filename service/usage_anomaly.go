@@ -16,7 +16,8 @@ import (
 	"github.com/QuantumNous/new-api/setting/system_setting"
 )
 
-// 用量异常监测（防盗刷）。只在主节点运行，周期性读 quota_data 与审计日志，
+// 用量异常监测（防盗刷）。周期扫描只在主节点运行，反蒸馏即时事件由命中节点异步提交。
+// 周期性读 quota_data 与审计日志，
 // 用 pkg/usageanomaly 检测，结果按去重键写入 usage_anomaly_events，再按级别推送 Telegram。
 //
 // 总开关和 Telegram 机器人只读环境变量，不进后台：管理员账号被盗时，攻击者不能在后台把监测关掉或换掉推送去向。
@@ -331,12 +332,15 @@ func (m *usageAnomalyMonitor) run(now time.Time) error {
 }
 
 func (m *usageAnomalyMonitor) persistAndNotify(now time.Time, findings []usageanomaly.Finding) error {
-	existing, err := model.CountUsageAnomalyEvents()
-	if err != nil {
-		return fmt.Errorf("count events: %w", err)
+	// 仅周期扫描需要判断是否首次补记历史事件。实时拦截不查全表，也不静默第一条。
+	bootstrap := false
+	if len(findings) != 1 || findings[0].Rule != usageanomaly.RuleAntiDistill {
+		existing, err := model.CountUsageAnomalyEvents()
+		if err != nil {
+			return fmt.Errorf("count events: %w", err)
+		}
+		bootstrap = existing == 0
 	}
-	// 首次上线时表是空的，这一轮的发现只落库不推送，避免把当天已发生的事一股脑推出去
-	bootstrap := existing == 0
 
 	cfg := m.cfg
 	notifier := newUsageAnomalyNotifier(cfg)
@@ -370,9 +374,12 @@ func (m *usageAnomalyMonitor) persistAndNotify(now time.Time, findings []usagean
 		if !inserted {
 			continue
 		}
-		if f.Rule != usageanomaly.RuleAntiDistill { // 反蒸馏已在请求侧按用户限频记录。
-			common.SysLog(fmt.Sprintf("usage anomaly [%s] %s %s: %s", f.Severity, f.Rule, f.Username, f.Summary))
+		if f.Rule == usageanomaly.RuleAntiDistill {
+			// 插入成功的节点独占本次通知，不套用周期扫描的级别和冷却策略。
+			notifier.notifyDistill(ev, f.Evidence, cfg.Location)
+			continue
 		}
+		common.SysLog(fmt.Sprintf("usage anomaly [%s] %s %s: %s", f.Severity, f.Rule, f.Username, f.Summary))
 
 		status := model.UsageAnomalyNotifyPending
 		switch {

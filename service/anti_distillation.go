@@ -15,6 +15,7 @@ import (
 	"github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/i18n"
 	"github.com/QuantumNous/new-api/logger"
+	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/pkg/usageanomaly"
 	"github.com/QuantumNous/new-api/relaykit/types"
 	"github.com/bytedance/gopkg/util/gopool"
@@ -135,6 +136,7 @@ func (cfg antiDistillConfig) check(c *gin.Context, format types.RelayFormat, bod
 		}
 		if shouldRecord {
 			now := time.Now().Unix()
+			evidence["node"] = common.NodeName
 			record(usageanomaly.Finding{
 				UserID: userID, Username: common.GetContextKeyString(c, constant.ContextKeyUserName),
 				Rule: usageanomaly.RuleAntiDistill, Severity: usageanomaly.SeverityWarn,
@@ -176,4 +178,28 @@ func enqueueDistillFinding(f usageanomaly.Finding) {
 			common.SysError("anti_distill: " + err.Error())
 		}
 	})
+}
+
+func (n *usageAnomalyNotifier) notifyDistill(ev *model.UsageAnomalyEvent, evidence map[string]any, loc *time.Location) {
+	status := model.UsageAnomalyNotifySkipped
+	var notifiedAt int64
+	if n.enabled() {
+		action := "仅观测"
+		if evidence["action"] == "reject" {
+			action = "已拒绝"
+		}
+		text := fmt.Sprintf("⚠️ 蒸馏式请求超限 · %s\n用户：%s (#%d)\n令牌：#%v\n模型：%v\n协议：%v\n计数：%v/%v RPM\n节点：%v\n时间：%s",
+			action, ev.Username, ev.UserId, evidence["token_id"], evidence["model"], evidence["protocol"],
+			evidence["count"], evidence["threshold"], evidence["node"], time.Unix(ev.WindowEnd, 0).In(loc).Format("2006-01-02 15:04:05 -07:00"))
+		if err := n.send([]string{text}); err != nil {
+			status = model.UsageAnomalyNotifyFailed
+			common.SysError("anti_distill: telegram: " + err.Error())
+		} else {
+			status = model.UsageAnomalyNotifySent
+			notifiedAt = time.Now().Unix()
+		}
+	}
+	if err := model.UpdateUsageAnomalyNotify(ev.Id, status, notifiedAt); err != nil {
+		common.SysError("anti_distill: update notification status: " + err.Error())
+	}
 }

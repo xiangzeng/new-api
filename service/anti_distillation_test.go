@@ -207,25 +207,32 @@ func TestAntiDistillOffAndExempt(t *testing.T) {
 	}
 }
 
+func distillTelegramFixture(t *testing.T, handler http.HandlerFunc) {
+	t.Helper()
+	telegram := httptest.NewServer(handler)
+	t.Cleanup(telegram.Close)
+	oldAPI, oldNode, oldMaster := usageAnomalyTelegramAPI, common.NodeName, common.IsMasterNode
+	usageAnomalyTelegramAPI, common.NodeName, common.IsMasterNode = telegram.URL, "us-test", false
+	t.Cleanup(func() { usageAnomalyTelegramAPI, common.NodeName, common.IsMasterNode = oldAPI, oldNode, oldMaster })
+	t.Setenv("USAGE_ANOMALY_TG_BOT_TOKEN", "test-token")
+	t.Setenv("USAGE_ANOMALY_TG_CHAT_ID", "42")
+	t.Setenv("USAGE_ANOMALY_ENABLED", "false")
+	t.Setenv("USAGE_ANOMALY_NOTIFY_MIN_SEVERITY", "critical")
+	truncate(t)
+	seedUser(t, 89, 500)
+	require.NoError(t, model.DB.AutoMigrate(&model.UsageAnomalyEvent{}))
+	t.Cleanup(func() { model.DB.Exec("DELETE FROM usage_anomaly_events") })
+}
+
 func TestAntiDistillObserveAndCrossNodeDedup(t *testing.T) {
 	srv, c, _ := distillFixture(t)
 	t.Setenv("ANTI_DISTILL_MODE", "observe")
 	t.Setenv("ANTI_DISTILL_RPM", "1")
 	fake := &fakeTelegram{}
-	telegram := httptest.NewServer(http.HandlerFunc(fake.handler))
-	t.Cleanup(telegram.Close)
-	oldAPI := usageAnomalyTelegramAPI
-	usageAnomalyTelegramAPI = telegram.URL
-	t.Cleanup(func() { usageAnomalyTelegramAPI = oldAPI })
-	t.Setenv("USAGE_ANOMALY_TG_BOT_TOKEN", "test-token")
-	t.Setenv("USAGE_ANOMALY_TG_CHAT_ID", "42")
+	distillTelegramFixture(t, fake.handler)
 	cfg := loadAntiDistillConfig()
-	truncate(t)
-	seedUser(t, 89, 500)
-	require.NoError(t, model.DB.AutoMigrate(&model.UsageAnomalyEvent{}))
-	t.Cleanup(func() { model.DB.Exec("DELETE FROM usage_anomaly_events") })
 	req := []byte(`{"model":"m","input":"private input"}`)
-	mon := usageAnomalyMonitor{cfg: usageanomaly.DefaultConfig()}
+	mon := usageAnomalyMonitor{cfg: usageAnomalyBaseConfig()}
 	calls := 0
 	record := func(f usageanomaly.Finding) {
 		calls++
@@ -233,6 +240,7 @@ func TestAntiDistillObserveAndCrossNodeDedup(t *testing.T) {
 		require.NoError(t, mon.persistAndNotify(time.Now(), []usageanomaly.Finding{f}))
 		// 另一节点同时告警，去重键不同也不得重复落库。
 		f.DedupeKey += "-other"
+		f.Evidence["node"] = "hk-test"
 		require.NoError(t, mon.persistAndNotify(time.Now(), []usageanomaly.Finding{f}))
 	}
 	for range 3 {
@@ -244,16 +252,74 @@ func TestAntiDistillObserveAndCrossNodeDedup(t *testing.T) {
 	require.Len(t, rows, 1)
 	assert.NotContains(t, rows[0].Evidence, "private input")
 	assert.Contains(t, rows[0].Evidence, `"count":2`)
-	assert.Empty(t, fake.messages()) // 首次空表只落库
+	assert.Equal(t, model.UsageAnomalyNotifySent, rows[0].NotifyStatus)
+	require.Len(t, fake.messages(), 1, "实时事件即使首次空表也应发送，跨节点只发一条")
+	assert.Contains(t, fake.messages()[0], "仅观测")
 	require.NoError(t, model.DB.Model(&rows[0]).Updates(map[string]any{"created_at": time.Now().Unix() - 601, "dedupe_key": "old-event"}).Error)
 	srv.FastForward(10 * time.Minute)
 	for range 2 {
 		require.Nil(t, cfg.check(c, types.RelayFormatOpenAIResponses, req, record))
 	}
 	assert.Equal(t, 2, calls)
-	require.Len(t, fake.messages(), 1)
+	require.Len(t, fake.messages(), 2)
 	assert.Contains(t, fake.messages()[0], "蒸馏式请求超限")
 	assert.NotContains(t, fake.messages()[0], "private input")
+}
+
+func TestAntiDistillImmediateTelegramDoesNotBlockRejection(t *testing.T) {
+	for _, tc := range []struct {
+		name                     string
+		httpStatus, notifyStatus int
+	}{
+		{"sent", http.StatusOK, model.UsageAnomalyNotifySent},
+		{"failed", http.StatusBadGateway, model.UsageAnomalyNotifyFailed},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, c, cfg := distillFixture(t)
+			cfg.rpm = 1
+			c.Set("username", "test_user")
+			c.Set("token_key", "private-key")
+			arrived := make(chan string, 1)
+			release := make(chan struct{})
+			distillTelegramFixture(t, func(w http.ResponseWriter, r *http.Request) {
+				assert.Equal(t, "42", r.PostFormValue("chat_id"))
+				arrived <- r.PostFormValue("text")
+				<-release
+				w.WriteHeader(tc.httpStatus)
+			})
+			req := []byte(`{"model":"test-model","input":"private input"}`)
+			require.Nil(t, cfg.check(c, types.RelayFormatOpenAIResponses, req, enqueueDistillFinding))
+			// 让本机 Telegram 暂不响应，验证请求已独立返回 403。
+			result := make(chan *types.NewAPIError, 1)
+			go func() { result <- cfg.check(c, types.RelayFormatOpenAIResponses, req, enqueueDistillFinding) }()
+			var msg string
+			func() {
+				defer close(release)
+				select {
+				case err := <-result:
+					require.NotNil(t, err)
+					assert.Equal(t, http.StatusForbidden, err.StatusCode)
+				case <-time.After(3 * time.Second):
+					t.Fatal("403 waited for Telegram")
+				}
+				select {
+				case msg = <-arrived:
+				case <-time.After(3 * time.Second):
+					t.Fatal("no immediate notification")
+				}
+			}()
+			for _, field := range []string{"已拒绝", "test_user (#89)", "令牌：#88", "模型：test-model", "协议：openai_responses", "2/1 RPM", "节点：us-test", "时间：", "+08:00"} {
+				assert.Contains(t, msg, field)
+			}
+			assert.NotContains(t, msg, "private input")
+			assert.NotContains(t, msg, "private-key")
+			assert.NotContains(t, msg, "test-token")
+			require.Eventually(t, func() bool {
+				var ev model.UsageAnomalyEvent
+				return model.DB.Where("user_id = ? AND rule = ?", 89, "anti_distill").First(&ev).Error == nil && ev.NotifyStatus == tc.notifyStatus
+			}, 3*time.Second, 10*time.Millisecond)
+		})
+	}
 }
 
 func TestAntiDistillRedisFailOpen(t *testing.T) {
