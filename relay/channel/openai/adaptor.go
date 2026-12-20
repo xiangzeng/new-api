@@ -465,8 +465,13 @@ func (a *Adaptor) ConvertImageRequest(c *gin.Context, info *relaycommon.RelayInf
 
 		// 写入所有非文件字段
 		if mf != nil {
+			// The replayable form still contains the original, possibly empty size.
+			writeSize := request.Size != "" && request.Size != url.Values(mf.Value).Get("size")
+			if writeSize {
+				writer.WriteField("size", request.Size)
+			}
 			for key, values := range mf.Value {
-				if key == "model" {
+				if key == "model" || (key == "size" && writeSize) {
 					continue
 				}
 				for _, value := range values {

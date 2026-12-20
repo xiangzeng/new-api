@@ -53,6 +53,15 @@ func ImageHelper(c *gin.Context, info *relaycommon.RelayInfo) (newAPIError *type
 		}
 		requestBody = common.NewReplayableBodyReader(storage)
 	} else {
+		// Dragon can fall back to 1024x1024 despite the resolution suffix.
+		if info.ApiType == constant.APITypeOpenAI && strings.TrimSpace(request.Size) == "" {
+			switch request.Model {
+			case "gpt-image-2-2k", "gpt-image-2.5-ext-2k":
+				request.Size = "2048x2048"
+			case "gpt-image-2-4k", "gpt-image-2.5-ext-4k":
+				request.Size = "3840x2160"
+			}
+		}
 		convertedRequest, err := adaptor.ConvertImageRequest(c, info, *request)
 		if err != nil {
 			return types.NewError(err, types.ErrorCodeConvertRequestFailed)
