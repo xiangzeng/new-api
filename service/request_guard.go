@@ -1,0 +1,1119 @@
+package service
+
+import (
+	"context"
+	"fmt"
+	"hash/fnv"
+	"net/http"
+	"strconv"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"github.com/QuantumNous/new-api/common"
+	"github.com/QuantumNous/new-api/constant"
+	"github.com/QuantumNous/new-api/logger"
+	"github.com/QuantumNous/new-api/model"
+	"github.com/QuantumNous/new-api/pkg/usageanomaly"
+	"github.com/QuantumNous/new-api/relaykit/types"
+	"github.com/QuantumNous/new-api/setting/operation_setting"
+	"github.com/bytedance/gopkg/util/gopool"
+	"github.com/gin-gonic/gin"
+	"github.com/go-redis/redis/v8"
+)
+
+const (
+	RequestGuardDecisionAllowExempt    = "allow_exempt"
+	RequestGuardDecisionAllowWhitelist = "allow_whitelist"
+	RequestGuardDecisionAllowClean     = "allow_clean"
+	RequestGuardDecisionGrayTagged     = "gray_tagged"
+	RequestGuardDecisionRateLimited    = "rate_limited"
+	RequestGuardDecisionBlocked        = "blocked"
+)
+
+// RequestGuardReviewInput 阶段 2（#372 Jev）二审输入载荷，已完成首尾裁剪与归一化哈希。
+type RequestGuardReviewInput struct {
+	RequestID           string
+	UserID              int
+	TokenID             int
+	Group               string
+	Model               string
+	Format              types.RelayFormat
+	UserAgent           string
+	RiskTags            []string
+	ContentHash         string
+	SystemExcerpt       string
+	UserExcerpt         string
+	Shape               RequestGuardShape
+	RecentEmpty502User  int64
+	RecentEmpty502Token int64
+}
+
+// RequestGuardReviewVerdict 二审判定结果。
+type RequestGuardReviewVerdict struct {
+	Reviewer  string             `json:"reviewer,omitempty"`
+	Decision  string             `json:"decision,omitempty"` // allow | shadow_flag | block
+	RiskLevel string             `json:"risk_level,omitempty"`
+	Scores    map[string]float64 `json:"scores,omitempty"`
+	Cached    bool               `json:"cached,omitempty"`
+	LatencyMs int64              `json:"latency_ms,omitempty"`
+	Reason    string             `json:"reason,omitempty"`
+}
+
+// SecondStageReviewer 二阶段审核扩展接口（阶段 1 默认 Noop，阶段 2 接入 TypeSafe AI Jev）。
+type SecondStageReviewer interface {
+	Name() string
+	Review(ctx context.Context, input RequestGuardReviewInput) (*RequestGuardReviewVerdict, error)
+}
+
+type noopSecondStageReviewer struct{}
+
+func (noopSecondStageReviewer) Name() string { return "noop" }
+func (noopSecondStageReviewer) Review(_ context.Context, _ RequestGuardReviewInput) (*RequestGuardReviewVerdict, error) {
+	return nil, nil
+}
+
+var (
+	secondStageReviewerMu sync.RWMutex
+	secondStageReviewer   SecondStageReviewer = noopSecondStageReviewer{}
+)
+
+// RegisterSecondStageReviewer 注册二阶段审核器（传 nil 恢复为 noop）。
+func RegisterSecondStageReviewer(r SecondStageReviewer) {
+	secondStageReviewerMu.Lock()
+	defer secondStageReviewerMu.Unlock()
+	if r == nil {
+		secondStageReviewer = noopSecondStageReviewer{}
+		return
+	}
+	secondStageReviewer = r
+}
+
+func GetSecondStageReviewer() SecondStageReviewer {
+	secondStageReviewerMu.RLock()
+	defer secondStageReviewerMu.RUnlock()
+	return secondStageReviewer
+}
+
+// RequestGuardResult 单次请求的初筛与空完成联动结果，存入 gin.Context 并挂入日志 admin_info。
+type RequestGuardResult struct {
+	Decision            string                     `json:"decision"`
+	Mode                string                     `json:"mode,omitempty"`
+	RiskTags            []string                   `json:"risk_tags,omitempty"`
+	MatchedRules        []string                   `json:"matched_rules,omitempty"`
+	ClientTag           string                     `json:"client_tag,omitempty"`
+	PolicyName          string                     `json:"policy_name,omitempty"`
+	ContentHashPrefix   string                     `json:"content_hash,omitempty"`
+	Shape               RequestGuardShape          `json:"shape"`
+	RecentEmpty502User  int64                      `json:"recent_empty_502_user,omitempty"`
+	RecentEmpty502Token int64                      `json:"recent_empty_502_token,omitempty"`
+	Empty502RetryCapped bool                       `json:"empty_502_retry_capped,omitempty"`
+	Empty502Attempts    int                        `json:"empty_502_attempts,omitempty"`
+	SecondStage         *RequestGuardReviewVerdict `json:"second_stage,omitempty"`
+
+	// 内部字段：不序列化进 admin_info
+	fullContentHash string
+	mu              sync.Mutex
+}
+
+func (r *RequestGuardResult) IsRisky() bool {
+	if r == nil {
+		return false
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return len(r.RiskTags) > 0
+}
+
+// HasIntrinsicRiskShape 返回请求本身是否命中高危形态/软关键词/可疑来源（不含 recent_empty_502 历史标签），
+// 用于空完成 502 冷却计数与冷却触发判定，避免流式正常请求撞到死号时反噬误冷却。
+func (r *RequestGuardResult) HasIntrinsicRiskShape() bool {
+	if r == nil {
+		return false
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return hasNonEmpty502RiskShape(r.RiskTags)
+}
+
+func (r *RequestGuardResult) ContentHash() string {
+	if r == nil {
+		return ""
+	}
+	return r.fullContentHash
+}
+
+func (r *RequestGuardResult) addRiskTag(tag string) {
+	if tag == "" {
+		return
+	}
+	for _, existing := range r.RiskTags {
+		if existing == tag {
+			return
+		}
+	}
+	r.RiskTags = append(r.RiskTags, tag)
+}
+
+func (r *RequestGuardResult) addMatchedRule(rule string) {
+	if rule == "" {
+		return
+	}
+	for _, existing := range r.MatchedRules {
+		if existing == rule {
+			return
+		}
+	}
+	r.MatchedRules = append(r.MatchedRules, rule)
+}
+
+// ToAdminInfoMap 返回可写入 logs.other.admin_info.request_guard 的精简字典（不含正文与密钥）。
+func (r *RequestGuardResult) ToAdminInfoMap() map[string]any {
+	if r == nil {
+		return nil
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+
+	m := map[string]any{
+		"decision": r.Decision,
+		"shape":    r.Shape,
+	}
+	if r.Mode != "" {
+		m["mode"] = r.Mode
+	}
+	if len(r.RiskTags) > 0 {
+		tags := make([]string, len(r.RiskTags))
+		copy(tags, r.RiskTags)
+		m["risk_tags"] = tags
+	}
+	if len(r.MatchedRules) > 0 {
+		rules := make([]string, len(r.MatchedRules))
+		copy(rules, r.MatchedRules)
+		m["matched_rules"] = rules
+	}
+	if r.ClientTag != "" {
+		m["client_tag"] = r.ClientTag
+	}
+	if r.PolicyName != "" {
+		m["policy_name"] = r.PolicyName
+	}
+	if r.ContentHashPrefix != "" {
+		m["content_hash"] = r.ContentHashPrefix
+	}
+	if r.RecentEmpty502User > 0 {
+		m["recent_empty_502_user"] = r.RecentEmpty502User
+	}
+	if r.RecentEmpty502Token > 0 {
+		m["recent_empty_502_token"] = r.RecentEmpty502Token
+	}
+	if r.Empty502RetryCapped {
+		m["empty_502_retry_capped"] = true
+	}
+	if r.Empty502Attempts > 0 {
+		m["empty_502_attempts"] = r.Empty502Attempts
+	}
+	if r.SecondStage != nil {
+		m["second_stage"] = r.SecondStage
+	}
+	return m
+}
+
+var requestGuardRedisNextWarn atomic.Int64
+
+func requestGuardFailOpen(c *gin.Context, reason string) {
+	now := time.Now().Unix()
+	if next := requestGuardRedisNextWarn.Load(); now >= next && requestGuardRedisNextWarn.CompareAndSwap(next, now+60) {
+		logger.LogWarn(c, "request_guard: Redis unavailable ("+reason+"), fail-open")
+	}
+}
+
+// Redis 滑动窗口计数脚本（60s RPM 或自定义窗口）。
+var requestGuardSlideCountScript = redis.NewScript(`
+local t = redis.call('TIME')
+local now = t[1] * 1000 + math.floor(t[2] / 1000)
+local win = tonumber(ARGV[2]) * 1000
+redis.call('ZREMRANGEBYSCORE', KEYS[1], '-inf', now - win)
+redis.call('ZADD', KEYS[1], now, ARGV[1])
+redis.call('EXPIRE', KEYS[1], tonumber(ARGV[2]))
+return redis.call('ZCARD', KEYS[1])
+`)
+
+// Redis 只读窗口统计脚本（不新增成员）。
+var requestGuardReadWindowScript = redis.NewScript(`
+local t = redis.call('TIME')
+local now = t[1] * 1000 + math.floor(t[2] / 1000)
+local win = tonumber(ARGV[1]) * 1000
+redis.call('ZREMRANGEBYSCORE', KEYS[1], '-inf', now - win)
+return redis.call('ZCARD', KEYS[1])
+`)
+
+// Redis 告警去重锁（同用户同规则 600s 仅发一次异常事件，60s 仅打一次 warn 日志）。
+var requestGuardAlertThrottleScript = redis.NewScript(`
+local record, warn = 0, 0
+if redis.call('SET', KEYS[1], '1', 'NX', 'EX', 600) then record = 1 end
+if redis.call('SET', KEYS[2], '1', 'NX', 'EX', 60) then warn = 1 end
+return {record, warn}
+`)
+
+// CheckRequestGuard 执行阶段 1 入口风控初筛。
+// 返回 (result, rejectionError)；若 rejectionError != nil，中间件应直接中止请求并返回对应协议错误。
+func CheckRequestGuard(c *gin.Context, format types.RelayFormat, body []byte, bodyTooLarge bool) (*RequestGuardResult, *types.NewAPIError) {
+	compiled := operation_setting.GetRequestGuardConfig()
+	return checkRequestGuardWithConfig(c, format, body, bodyTooLarge, compiled, enqueueRequestGuardFinding)
+}
+
+func checkRequestGuardWithConfig(
+	c *gin.Context,
+	format types.RelayFormat,
+	body []byte,
+	bodyTooLarge bool,
+	compiled *operation_setting.CompiledRequestGuardConfig,
+	recordFinding func(usageanomaly.Finding),
+) (*RequestGuardResult, *types.NewAPIError) {
+	if compiled == nil || !compiled.Config.Enabled || compiled.Config.Mode == operation_setting.RequestGuardModeOff {
+		return nil, nil
+	}
+
+	userID := c.GetInt("id")
+	tokenID := c.GetInt("token_id")
+	group := resolveRequestGuardGroup(c)
+	ua := ""
+	betaHeader := ""
+	if c.Request != nil {
+		ua = c.Request.UserAgent()
+		betaHeader = c.GetHeader("anthropic-beta")
+	}
+	uaLower := strings.ToLower(ua)
+	betaLower := strings.ToLower(betaHeader)
+
+	result := &RequestGuardResult{
+		Decision: RequestGuardDecisionAllowClean,
+		Mode:     compiled.Config.Mode,
+	}
+	defer func() {
+		common.SetContextKey(c, constant.ContextKeyRequestGuardResult, result)
+	}()
+
+	// (0) 豁免用户/令牌直接放行
+	if compiled.ExemptUsers[userID] || compiled.ExemptTokens[tokenID] {
+		result.Decision = RequestGuardDecisionAllowExempt
+		return result, nil
+	}
+
+	var parsed parsedGuardPayload
+	if bodyTooLarge {
+		parsed.Shape.BodySkipped = true
+	} else {
+		parsed = parseRequestGuardPayload(format, body)
+	}
+	result.Shape = parsed.Shape
+	result.fullContentHash = parsed.ContentHash
+	if len(parsed.ContentHash) >= 16 {
+		result.ContentHashPrefix = parsed.ContentHash[:16]
+	}
+
+	enforce := compiled.Config.Mode == operation_setting.RequestGuardModeEnforce
+	combinedText := ""
+	if parsed.Shape.Parsed {
+		if parsed.SystemText != "" && parsed.UserText != "" {
+			combinedText = parsed.SystemText + "\n" + parsed.UserText
+		} else if parsed.SystemText != "" {
+			combinedText = parsed.SystemText
+		} else {
+			combinedText = parsed.UserText
+		}
+	}
+	combinedLower := strings.ToLower(combinedText)
+
+	// (1) 高置信违规 / 黑名单直拦（最高优先级）
+	if hitRule := matchRequestGuardBlacklist(compiled, userID, tokenID, uaLower, parsed.ContentHash, combinedLower, combinedText); hitRule != "" {
+		result.addRiskTag("blacklist_hit")
+		result.addMatchedRule(hitRule)
+		if enforce {
+			result.Decision = RequestGuardDecisionBlocked
+			emitRequestGuardAlert(c, userID, tokenID, parsed.Shape.Model, format, hitRule, "block", recordFinding)
+			return result, buildRequestGuardError(c, format, http.StatusForbidden, "request_guard_blocked",
+				"请求命中安全风控规则已拦截，本次请求不计费",
+				"Request blocked by security guard rule (not billed)")
+		}
+		result.Decision = RequestGuardDecisionGrayTagged
+		result.addRiskTag("blocked_shadow")
+		emitRequestGuardAlert(c, userID, tokenID, parsed.Shape.Model, format, hitRule, "observe", recordFinding)
+	}
+
+	// (2) 空完成 502 跨请求联动检查（同指纹防重发 + 近期 502 滑窗/冷却锁读取）
+	cooldownActive := false
+	if userID > 0 {
+		if fpThreshold := compiled.Config.Empty502FingerprintBlockThreshold; fpThreshold > 0 && parsed.ContentHash != "" {
+			fpCount := readEmpty502FingerprintCount(c, userID, parsed.ContentHash)
+			if fpCount >= int64(fpThreshold) {
+				result.addRiskTag("empty_502_fingerprint_repeat")
+				result.addMatchedRule("empty_502_fingerprint")
+				if enforce {
+					result.Decision = RequestGuardDecisionRateLimited
+					emitRequestGuardAlert(c, userID, tokenID, parsed.Shape.Model, format, "empty_502_fingerprint_repeat", "rate_limit", recordFinding)
+					return result, buildRequestGuardError(c, format, http.StatusTooManyRequests, "empty_completion_retry_blocked",
+						"同一请求近期已触发上游空响应，已限制重复重试，请调整请求内容后重试（本次不计费）",
+						"Identical request recently triggered upstream empty completion; repeated retry blocked (not billed)")
+				}
+				result.Decision = RequestGuardDecisionGrayTagged
+				result.addRiskTag("empty_502_repeat_shadow")
+			}
+		}
+
+		userCount, tokenCount := readRecentEmpty502Counts(c, userID, tokenID, compiled.Config.Empty502WindowSeconds)
+		result.RecentEmpty502User = userCount
+		result.RecentEmpty502Token = tokenCount
+		cooldownActive = isEmpty502CooldownActive(c, compiled.Config.Empty502CooldownPerToken, userID, tokenID)
+
+		effectiveCount := max(userCount, tokenCount)
+		if compiled.Config.Empty502CooldownPerToken && tokenID > 0 {
+			effectiveCount = tokenCount
+		}
+		if effectiveCount >= int64(compiled.Config.Empty502GrayThreshold) || cooldownActive {
+			result.addRiskTag("recent_empty_502")
+		}
+	}
+
+	// (3) 白名单代码助手快通（需满足可信客户端信号 + 可配安全形态 + 无近期空完成 502 告警）
+	if compiled.Config.WhitelistEnabled && !hasTag(result.RiskTags, "recent_empty_502") && !hasTag(result.RiskTags, "blacklist_hit") {
+		if wlTag := matchWhitelistCodingAssistant(compiled, betaLower, uaLower, parsed.SystemText, parsed.Shape); wlTag != "" {
+			result.ClientTag = wlTag
+			result.Decision = RequestGuardDecisionAllowWhitelist
+			return result, nil
+		}
+	}
+
+	// (4) 灰区 / 高危形态识别与打标
+	if compiled.Config.FlagNonStreamSingleTurnNoTool && parsed.Shape.IsNonStreamSingleTurnNoTools(compiled.Config.NonStreamSingleTurnMinChars) {
+		result.addRiskTag("non_stream_single_turn_no_tools")
+		if parsed.Shape.SystemCount == 0 {
+			result.addRiskTag("non_stream_no_system_single_turn")
+		}
+	}
+	if len(compiled.SoftKeywords) > 0 && combinedLower != "" {
+		if hit, words := AcSearch(combinedLower, compiled.SoftKeywords, true); hit {
+			result.addRiskTag("soft_keyword_hit")
+			if len(words) > 0 {
+				result.addMatchedRule("soft_kw:" + truncateRunes(words[0], 32))
+			}
+		}
+	}
+	if uaTag := matchSubstring(uaLower, compiled.SuspectUAs); uaTag != "" {
+		result.ClientTag = uaTag
+		result.addRiskTag("suspect_client_ua")
+	}
+	if group != "" && compiled.HighRiskGroupSet[strings.ToLower(group)] {
+		result.addRiskTag("high_risk_group")
+	}
+
+	// 若近期空完成 502 达到冷却阈值或处于冷却期内，对高危形态（或全量，视配置）实施临时冷却 429，
+	// 并在持续攻击期间自动续期冷却锁，避免窗口滚过后每 15 分钟回漏一波毒请求。
+	if coolThreshold := compiled.Config.Empty502CooldownThreshold; coolThreshold > 0 {
+		effectiveEmptyCount := max(result.RecentEmpty502User, result.RecentEmpty502Token)
+		if compiled.Config.Empty502CooldownPerToken && tokenID > 0 {
+			effectiveEmptyCount = result.RecentEmpty502Token
+		}
+		if cooldownActive || effectiveEmptyCount >= int64(coolThreshold) {
+			applyCooldown := !compiled.Config.Empty502CooldownRiskOnly || hasNonEmpty502RiskShape(result.RiskTags)
+			if applyCooldown {
+				result.addRiskTag("empty_502_cooldown")
+				result.addMatchedRule("empty_502_cooldown")
+				if enforce {
+					refreshEmpty502CooldownLock(c, compiled.Config.Empty502CooldownPerToken, userID, tokenID, compiled.Config.Empty502CooldownHoldSeconds)
+					result.Decision = RequestGuardDecisionRateLimited
+					emitRequestGuardAlert(c, userID, tokenID, parsed.Shape.Model, format, "empty_502_cooldown", "cooldown", recordFinding)
+					return result, buildRequestGuardError(c, format, http.StatusTooManyRequests, "empty_completion_cooldown",
+						"当前令牌近期频繁触发上游空响应，高危形态请求已临时限流保护，请稍后重试（本次不计费）",
+						"High-risk requests temporarily rate-limited due to frequent upstream empty completions (not billed)")
+				}
+				result.Decision = RequestGuardDecisionGrayTagged
+				result.addRiskTag("empty_502_cooldown_shadow")
+			}
+		}
+	}
+
+	if len(result.RiskTags) > 0 && result.Decision == RequestGuardDecisionAllowClean {
+		result.Decision = RequestGuardDecisionGrayTagged
+	}
+
+	// (5) 高危来源 / 分组策略引擎
+	if policy := matchSourcePolicy(compiled.CompiledPolicies, group, userID, tokenID, uaLower, parsed.Shape.Model, len(result.RiskTags) > 0); policy != nil {
+		result.PolicyName = policy.Raw.Name
+		result.addMatchedRule("policy:" + policy.Raw.Name)
+		if rej := applySourcePolicy(c, format, compiled, policy, userID, tokenID, parsed.Shape.Model, enforce, result, recordFinding); rej != nil {
+			return result, rej
+		}
+	}
+
+	// (6) 二审扩展钩子（#372 接 Jev）
+	if compiled.Config.SecondStageEnabled && len(result.RiskTags) > 0 {
+		reviewer := GetSecondStageReviewer()
+		if reviewer != nil && reviewer.Name() != "noop" {
+			sysExcerpt, userExcerpt := buildReviewExcerpts(parsed.SystemText, parsed.UserText, compiled.Config.MaxExcerptBytes)
+			reviewInput := RequestGuardReviewInput{
+				RequestID:           c.GetString(common.RequestIdKey),
+				UserID:              userID,
+				TokenID:             tokenID,
+				Group:               group,
+				Model:               parsed.Shape.Model,
+				Format:              format,
+				UserAgent:           truncateRunes(ua, 128),
+				RiskTags:            append([]string(nil), result.RiskTags...),
+				ContentHash:         parsed.ContentHash,
+				SystemExcerpt:       sysExcerpt,
+				UserExcerpt:         userExcerpt,
+				Shape:               parsed.Shape,
+				RecentEmpty502User:  result.RecentEmpty502User,
+				RecentEmpty502Token: result.RecentEmpty502Token,
+			}
+			verdict, err := reviewer.Review(c.Request.Context(), reviewInput)
+			if err != nil {
+				logger.LogWarn(c, fmt.Sprintf("request_guard: second-stage reviewer %s failed (fail-open): %v", reviewer.Name(), err))
+			} else if verdict != nil {
+				if verdict.Reviewer == "" {
+					verdict.Reviewer = reviewer.Name()
+				}
+				result.SecondStage = verdict
+				if verdict.Decision == "block" {
+					result.addMatchedRule("second_stage:" + verdict.Reviewer)
+					if enforce {
+						result.Decision = RequestGuardDecisionBlocked
+						emitRequestGuardAlert(c, userID, tokenID, parsed.Shape.Model, format, "second_stage:"+verdict.Reviewer, "block", recordFinding)
+						return result, buildRequestGuardError(c, format, http.StatusForbidden, "request_guard_review_blocked",
+							"请求未通过内容安全审核，本次请求已拒绝且不计费",
+							"Request blocked by content safety review (not billed)")
+					}
+					result.addRiskTag("second_stage_block_shadow")
+				}
+			}
+		}
+	}
+
+	if len(result.RiskTags) > 0 {
+		logRequestGuardGrayTag(c, userID, tokenID, group, result)
+	}
+	return result, nil
+}
+
+func resolveRequestGuardGroup(c *gin.Context) string {
+	group := common.GetContextKeyString(c, constant.ContextKeyUsingGroup)
+	if group == "" {
+		group = common.GetContextKeyString(c, constant.ContextKeyTokenGroup)
+	}
+	if group == "" {
+		group = common.GetContextKeyString(c, constant.ContextKeyUserGroup)
+	}
+	return group
+}
+
+func matchRequestGuardBlacklist(
+	compiled *operation_setting.CompiledRequestGuardConfig,
+	userID, tokenID int,
+	uaLower, contentHash, combinedLower, combinedText string,
+) string {
+	if compiled.BlacklistUsers[userID] {
+		return "blacklist_user"
+	}
+	if compiled.BlacklistTokens[tokenID] {
+		return "blacklist_token"
+	}
+	if uaHit := matchSubstring(uaLower, compiled.BlacklistUAs); uaHit != "" {
+		return "blacklist_ua:" + truncateRunes(uaHit, 32)
+	}
+	if contentHash != "" {
+		for _, prefix := range compiled.BlacklistHashes {
+			if strings.HasPrefix(contentHash, prefix) {
+				return "blacklist_hash:" + truncateRunes(prefix, 16)
+			}
+		}
+	}
+	if len(compiled.BlacklistKeywords) > 0 && combinedLower != "" {
+		if hit, words := AcSearch(combinedLower, compiled.BlacklistKeywords, true); hit {
+			if len(words) > 0 {
+				return "blacklist_kw:" + truncateRunes(words[0], 32)
+			}
+			return "blacklist_kw"
+		}
+	}
+	if len(compiled.BlacklistRegexes) > 0 && combinedText != "" {
+		scanText := buildHeadTailSlice(combinedText, compiled.Config.MaxRegexScanBytes)
+		for idx, re := range compiled.BlacklistRegexes {
+			if re.MatchString(scanText) {
+				return fmt.Sprintf("blacklist_regex:%d", idx+1)
+			}
+		}
+	}
+	return ""
+}
+
+func matchWhitelistCodingAssistant(
+	compiled *operation_setting.CompiledRequestGuardConfig,
+	betaLower, uaLower, systemText string,
+	shape RequestGuardShape,
+) string {
+	// 防止仅伪造 UA 绕过：启用安全形态校验时，必须具备流式/工具/多轮特征之一（超大体量放行头部判定除外）。
+	if compiled.Config.WhitelistRequireSafeShape && !shape.BodySkipped && !shape.IsSafeCodingShape() {
+		return ""
+	}
+	if betaLower != "" {
+		for _, kw := range compiled.WhitelistBetaKeywords {
+			if strings.Contains(betaLower, kw) {
+				return "whitelist_beta:" + kw
+			}
+		}
+	}
+	if uaLower != "" {
+		for _, prefix := range compiled.WhitelistUAPrefixes {
+			if strings.HasPrefix(uaLower, prefix) {
+				return "whitelist_ua:" + strings.TrimSuffix(prefix, "/")
+			}
+		}
+	}
+	if systemText != "" && len(compiled.WhitelistSysPrefixes) > 0 {
+		// 对 system 前 1KB 做子串匹配：兼容 Claude Code 2.x 在 system[0] 注入 billing header 的格式。
+		sysHead := strings.ToLower(trimUTF8Prefix(systemText, 1024))
+		for _, marker := range compiled.WhitelistSysPrefixes {
+			if strings.Contains(sysHead, marker) {
+				return "whitelist_sys"
+			}
+		}
+	}
+	return ""
+}
+
+func matchSourcePolicy(
+	policies []operation_setting.CompiledSourcePolicy,
+	group string,
+	userID, tokenID int,
+	uaLower, modelName string,
+	hasRiskTags bool,
+) *operation_setting.CompiledSourcePolicy {
+	groupLower := strings.ToLower(strings.TrimSpace(group))
+	modelLower := strings.ToLower(strings.TrimSpace(modelName))
+
+	for i := range policies {
+		p := &policies[i]
+		if !p.Raw.Enabled {
+			continue
+		}
+		if p.Raw.OnlyRiskShape && !hasRiskTags {
+			continue
+		}
+		if len(p.GroupSet) > 0 && !p.GroupSet[groupLower] {
+			continue
+		}
+		if len(p.UserSet) > 0 && !p.UserSet[userID] {
+			continue
+		}
+		if len(p.TokenSet) > 0 && !p.TokenSet[tokenID] {
+			continue
+		}
+		if len(p.UserAgents) > 0 && matchSubstring(uaLower, p.UserAgents) == "" {
+			continue
+		}
+		if len(p.ModelPrefixes) > 0 && !hasAnyPrefix(modelLower, p.ModelPrefixes) {
+			continue
+		}
+		return p
+	}
+	return nil
+}
+
+func applySourcePolicy(
+	c *gin.Context,
+	format types.RelayFormat,
+	compiled *operation_setting.CompiledRequestGuardConfig,
+	policy *operation_setting.CompiledSourcePolicy,
+	userID, tokenID int,
+	modelName string,
+	enforce bool,
+	result *RequestGuardResult,
+	recordFinding func(usageanomaly.Finding),
+) *types.NewAPIError {
+	switch policy.Raw.Action {
+	case operation_setting.RequestGuardActionObserve:
+		result.addRiskTag("policy_observe")
+		result.Decision = RequestGuardDecisionGrayTagged
+		return nil
+
+	case operation_setting.RequestGuardActionRateLimit:
+		count, ok := incrementSourcePolicyRPM(c, policy.Raw.Name, userID, tokenID)
+		if !ok || count <= int64(policy.Raw.RpmLimit) {
+			return nil
+		}
+		result.addRiskTag("policy_rate_limited")
+		if enforce {
+			result.Decision = RequestGuardDecisionRateLimited
+			emitRequestGuardAlert(c, userID, tokenID, modelName, format, "policy_rpm:"+policy.Raw.Name, "rate_limit", recordFinding)
+			return buildRequestGuardError(c, format, http.StatusTooManyRequests, "request_guard_rate_limited",
+				fmt.Sprintf("当前来源请求频率受限（%d/%d RPM），请稍后重试（本次不计费）", count, policy.Raw.RpmLimit),
+				fmt.Sprintf("Source request rate limited (%d/%d RPM), please retry later (not billed)", count, policy.Raw.RpmLimit))
+		}
+		result.Decision = RequestGuardDecisionGrayTagged
+		result.addRiskTag("policy_rate_limit_shadow")
+		return nil
+
+	case operation_setting.RequestGuardActionGrayBlock:
+		if !shouldGrayBlock(c, policy.Raw.Name, policy.Raw.GrayBlockPercent) {
+			result.addRiskTag("policy_gray_pass")
+			result.Decision = RequestGuardDecisionGrayTagged
+			return nil
+		}
+		result.addRiskTag("policy_gray_blocked")
+		if enforce {
+			result.Decision = RequestGuardDecisionBlocked
+			emitRequestGuardAlert(c, userID, tokenID, modelName, format, "policy_gray:"+policy.Raw.Name, "gray_block", recordFinding)
+			return buildRequestGuardError(c, format, http.StatusForbidden, "request_guard_gray_blocked",
+				"当前分组或来源暂不支持此类高危形态请求，本次请求已拒绝且不计费",
+				"High-risk request pattern is restricted for this group/source (not billed)")
+		}
+		result.Decision = RequestGuardDecisionGrayTagged
+		result.addRiskTag("policy_gray_block_shadow")
+		return nil
+
+	case operation_setting.RequestGuardActionBlock:
+		result.addRiskTag("policy_blocked")
+		if enforce {
+			result.Decision = RequestGuardDecisionBlocked
+			emitRequestGuardAlert(c, userID, tokenID, modelName, format, "policy_block:"+policy.Raw.Name, "block", recordFinding)
+			return buildRequestGuardError(c, format, http.StatusForbidden, "request_guard_source_blocked",
+				"当前分组或来源暂不支持此类请求，本次请求已拒绝且不计费",
+				"This request is blocked by group/source security policy (not billed)")
+		}
+		result.Decision = RequestGuardDecisionGrayTagged
+		result.addRiskTag("policy_block_shadow")
+		return nil
+	}
+	return nil
+}
+
+func shouldGrayBlock(c *gin.Context, policyName string, percent int) bool {
+	if percent <= 0 {
+		return false
+	}
+	if percent >= 100 {
+		return true
+	}
+	seed := c.GetString(common.RequestIdKey)
+	if seed == "" {
+		seed = common.GetUUID()
+	}
+	h := fnv.New32a()
+	_, _ = h.Write([]byte(policyName))
+	_, _ = h.Write([]byte{':'})
+	_, _ = h.Write([]byte(seed))
+	return int(h.Sum32()%100) < percent
+}
+
+func incrementSourcePolicyRPM(c *gin.Context, policyName string, userID, tokenID int) (int64, bool) {
+	if !common.RedisEnabled || common.RDB == nil {
+		requestGuardFailOpen(c, "policy_rpm")
+		return 0, false
+	}
+	ctx, cancel := context.WithTimeout(c.Request.Context(), 200*time.Millisecond)
+	defer cancel()
+	key := fmt.Sprintf("req_guard:pol:%s:u:%d:t:%d:rpm", policyName, userID, tokenID)
+	count, err := requestGuardSlideCountScript.Run(ctx, common.RDB, []string{key}, common.GetUUID(), 60).Int64()
+	if err != nil {
+		requestGuardFailOpen(c, "policy_rpm_eval")
+		return 0, false
+	}
+	return count, true
+}
+
+func readEmpty502FingerprintCount(c *gin.Context, userID int, contentHash string) int64 {
+	if !common.RedisEnabled || common.RDB == nil || userID <= 0 || contentHash == "" {
+		return 0
+	}
+	ctx, cancel := context.WithTimeout(c.Request.Context(), 150*time.Millisecond)
+	defer cancel()
+	key := fmt.Sprintf("req_guard:empty502:fp:%d:%s", userID, contentHash[:min(len(contentHash), 32)])
+	val, err := common.RDB.Get(ctx, key).Int64()
+	if err != nil {
+		if err != redis.Nil {
+			requestGuardFailOpen(c, "empty502_fp_get")
+		}
+		return 0
+	}
+	return val
+}
+
+func readRecentEmpty502Counts(c *gin.Context, userID, tokenID, windowSeconds int) (int64, int64) {
+	if !common.RedisEnabled || common.RDB == nil || windowSeconds <= 0 {
+		return 0, 0
+	}
+	ctx, cancel := context.WithTimeout(c.Request.Context(), 150*time.Millisecond)
+	defer cancel()
+	var userCount, tokenCount int64
+	if userID > 0 {
+		uKey := fmt.Sprintf("req_guard:empty502:u:%d", userID)
+		if v, err := requestGuardReadWindowScript.Run(ctx, common.RDB, []string{uKey}, windowSeconds).Int64(); err == nil {
+			userCount = v
+		} else {
+			requestGuardFailOpen(c, "empty502_user_read")
+		}
+	}
+	if tokenID > 0 {
+		tKey := fmt.Sprintf("req_guard:empty502:t:%d", tokenID)
+		if v, err := requestGuardReadWindowScript.Run(ctx, common.RDB, []string{tKey}, windowSeconds).Int64(); err == nil {
+			tokenCount = v
+		}
+	}
+	return userCount, tokenCount
+}
+
+// IsUpstreamEmptyCompletionError 统一识别上游空完成 502（含 Kiro-RS 返回的 502 空响应体与 OpenAI 本地检出空完成）。
+func IsUpstreamEmptyCompletionError(err *types.NewAPIError, upstreamEmptyFlag bool) bool {
+	if upstreamEmptyFlag {
+		return true
+	}
+	if err == nil {
+		return false
+	}
+	if err.GetErrorCode() == types.ErrorCodeEmptyResponse {
+		return true
+	}
+	if err.StatusCode != http.StatusBadGateway {
+		return false
+	}
+	compiled := operation_setting.GetRequestGuardConfig()
+	if compiled == nil || len(compiled.Empty502Keywords) == 0 {
+		return false
+	}
+	hit, _ := AcSearch(strings.ToLower(err.Error()), compiled.Empty502Keywords, true)
+	return hit
+}
+
+// MaxEmptyCompletion502Retries 返回本次请求允许因空完成 502 换渠道重试的最大次数。
+// 灰区/高危形态默认 0 次（直接失败不扩散），普通请求默认 1 次。
+func MaxEmptyCompletion502Retries(c *gin.Context) int {
+	compiled := operation_setting.GetRequestGuardConfig()
+	if compiled == nil || !compiled.Config.Enabled || compiled.Config.Mode == operation_setting.RequestGuardModeOff {
+		return -1 // 不干预原有重试逻辑
+	}
+	if compiled.Config.Mode != operation_setting.RequestGuardModeEnforce {
+		return -1
+	}
+	if res := GetRequestGuardResult(c); res != nil && res.IsRisky() {
+		return compiled.Config.Empty502MaxRetriesRisk
+	}
+	return compiled.Config.Empty502MaxRetriesNormal
+}
+
+func empty502CooldownLockKey(perToken bool, userID, tokenID int) string {
+	if perToken && tokenID > 0 {
+		return fmt.Sprintf("req_guard:empty502:cooldown:t:%d", tokenID)
+	}
+	if userID > 0 {
+		return fmt.Sprintf("req_guard:empty502:cooldown:u:%d", userID)
+	}
+	return ""
+}
+
+func isEmpty502CooldownActive(c *gin.Context, perToken bool, userID, tokenID int) bool {
+	if !common.RedisEnabled || common.RDB == nil {
+		return false
+	}
+	key := empty502CooldownLockKey(perToken, userID, tokenID)
+	if key == "" {
+		return false
+	}
+	ctx, cancel := context.WithTimeout(c.Request.Context(), 150*time.Millisecond)
+	defer cancel()
+	exists, err := common.RDB.Exists(ctx, key).Result()
+	if err != nil {
+		requestGuardFailOpen(c, "empty502_cooldown_get")
+		return false
+	}
+	return exists > 0
+}
+
+func refreshEmpty502CooldownLock(c *gin.Context, perToken bool, userID, tokenID, holdSeconds int) {
+	if !common.RedisEnabled || common.RDB == nil || holdSeconds <= 0 {
+		return
+	}
+	key := empty502CooldownLockKey(perToken, userID, tokenID)
+	if key == "" {
+		return
+	}
+	ctx, cancel := context.WithTimeout(c.Request.Context(), 150*time.Millisecond)
+	defer cancel()
+	_ = common.RDB.Set(ctx, key, "1", time.Duration(holdSeconds)*time.Second).Err()
+}
+
+// RecordEmptyCompletion502 记录上游空完成 502 到 Redis（同内容指纹短期计数 + 滑窗与冷却锁），
+// 并更新上下文中的 RequestGuardResult 供日志审计。
+func RecordEmptyCompletion502(c *gin.Context, channelID int, modelName string) {
+	compiled := operation_setting.GetRequestGuardConfig()
+	if compiled == nil || !compiled.Config.Enabled || compiled.Config.Mode == operation_setting.RequestGuardModeOff {
+		return
+	}
+	userID := c.GetInt("id")
+	tokenID := c.GetInt("token_id")
+	res := GetRequestGuardResult(c)
+	contentHash := ""
+	hasRiskShape := false
+	if res != nil {
+		hasRiskShape = res.HasIntrinsicRiskShape()
+		res.mu.Lock()
+		res.Empty502Attempts++
+		contentHash = res.fullContentHash
+		res.mu.Unlock()
+	}
+
+	if !common.RedisEnabled || common.RDB == nil {
+		return
+	}
+	ctx, cancel := context.WithTimeout(c.Request.Context(), 200*time.Millisecond)
+	defer cancel()
+
+	// 同内容指纹防重发始终记录（无论流式/非流式），阻断同一条毒请求跨请求重发。
+	if userID > 0 && contentHash != "" && compiled.Config.Empty502FingerprintWindowSeconds > 0 {
+		fpKey := fmt.Sprintf("req_guard:empty502:fp:%d:%s", userID, contentHash[:min(len(contentHash), 32)])
+		pipe := common.RDB.Pipeline()
+		pipe.Incr(ctx, fpKey)
+		pipe.Expire(ctx, fpKey, time.Duration(compiled.Config.Empty502FingerprintWindowSeconds)*time.Second)
+		_, _ = pipe.Exec(ctx)
+	}
+
+	// 冷却滑窗计数：默认仅计高危/灰区形态触发的空完成 502，防止号池异常时流式大户撞死号反噬误冷却。
+	if !compiled.Config.Empty502CountRiskOnly || hasRiskShape {
+		winSec := compiled.Config.Empty502WindowSeconds
+		var uCnt, tCnt int64
+		if userID > 0 {
+			uKey := fmt.Sprintf("req_guard:empty502:u:%d", userID)
+			if v, err := requestGuardSlideCountScript.Run(ctx, common.RDB, []string{uKey}, common.GetUUID(), winSec).Int64(); err == nil {
+				uCnt = v
+			}
+		}
+		if tokenID > 0 {
+			tKey := fmt.Sprintf("req_guard:empty502:t:%d", tokenID)
+			if v, err := requestGuardSlideCountScript.Run(ctx, common.RDB, []string{tKey}, common.GetUUID(), winSec).Int64(); err == nil {
+				tCnt = v
+			}
+		}
+		if coolThresh := compiled.Config.Empty502CooldownThreshold; coolThresh > 0 {
+			effective := max(uCnt, tCnt)
+			if compiled.Config.Empty502CooldownPerToken && tokenID > 0 {
+				effective = tCnt
+			}
+			if effective >= int64(coolThresh) {
+				refreshEmpty502CooldownLock(c, compiled.Config.Empty502CooldownPerToken, userID, tokenID, compiled.Config.Empty502CooldownHoldSeconds)
+			}
+		}
+	}
+	logger.LogWarn(c, fmt.Sprintf("request_guard: recorded empty_502 user=%d token=%d channel=%d model=%s risk_shape=%v",
+		userID, tokenID, channelID, truncateRunes(modelName, 64), hasRiskShape))
+}
+
+// MarkRequestGuardEmpty502RetryCapped 标记本次请求因空完成 502 重试上限而提前终止重试。
+func MarkRequestGuardEmpty502RetryCapped(c *gin.Context) {
+	if res := GetRequestGuardResult(c); res != nil {
+		res.mu.Lock()
+		res.Empty502RetryCapped = true
+		res.mu.Unlock()
+	}
+}
+
+func GetRequestGuardResult(c *gin.Context) *RequestGuardResult {
+	if c == nil {
+		return nil
+	}
+	v, ok := c.Get(string(constant.ContextKeyRequestGuardResult))
+	if !ok {
+		return nil
+	}
+	res, _ := v.(*RequestGuardResult)
+	return res
+}
+
+// AppendRequestGuardAdminInfo 将风控初筛结果挂入 logs.other.admin_info.request_guard（仅管理员可见）。
+func AppendRequestGuardAdminInfo(c *gin.Context, adminInfo map[string]interface{}) {
+	if c == nil || adminInfo == nil {
+		return
+	}
+	res := GetRequestGuardResult(c)
+	if res == nil {
+		return
+	}
+	// 普通干净放行且未触发空完成限制时保持日志精简；其余情况一律落盘便于灰区追踪与 #372 回放对照。
+	if res.Decision == RequestGuardDecisionAllowClean &&
+		!res.IsRisky() &&
+		res.PolicyName == "" &&
+		res.Empty502Attempts == 0 &&
+		!res.Empty502RetryCapped &&
+		res.SecondStage == nil {
+		return
+	}
+	adminInfo["request_guard"] = res.ToAdminInfoMap()
+}
+
+func buildRequestGuardError(c *gin.Context, format types.RelayFormat, statusCode int, code, zhMsg, enMsg string) *types.NewAPIError {
+	msg := fmt.Sprintf("[请求风控] %s / [Request Guard] %s", zhMsg, enMsg)
+	if id := c.GetString(common.RequestIdKey); id != "" {
+		msg = common.MessageWithRequestId(msg, id)
+	}
+	if format == types.RelayFormatClaude {
+		claudeType := "permission_error"
+		if statusCode == http.StatusTooManyRequests {
+			claudeType = "rate_limit_error"
+		}
+		return types.WithClaudeError(types.ClaudeError{Type: claudeType, Message: msg}, statusCode, types.ErrOptionWithSkipRetry())
+	}
+	return types.WithOpenAIError(types.OpenAIError{
+		Type: code, Code: code, Message: msg,
+	}, statusCode, types.ErrOptionWithSkipRetry())
+}
+
+func logRequestGuardGrayTag(c *gin.Context, userID, tokenID int, group string, res *RequestGuardResult) {
+	payload := map[string]any{
+		"rule":         usageanomaly.RuleRequestGuard,
+		"decision":     res.Decision,
+		"user_id":      userID,
+		"token_id":     tokenID,
+		"group":        group,
+		"model":        truncateRunes(res.Shape.Model, 64),
+		"risk_tags":    res.RiskTags,
+		"content_hash": res.ContentHashPrefix,
+		"stream":       res.Shape.Stream,
+		"msg_count":    res.Shape.MessageCount,
+		"tools_count":  res.Shape.ToolsCount,
+	}
+	if res.ClientTag != "" {
+		payload["client_tag"] = res.ClientTag
+	}
+	if res.PolicyName != "" {
+		payload["policy"] = res.PolicyName
+	}
+	line, _ := common.Marshal(payload)
+	logger.LogInfo(c, string(line))
+}
+
+func emitRequestGuardAlert(
+	c *gin.Context,
+	userID, tokenID int,
+	modelName string,
+	format types.RelayFormat,
+	reason, action string,
+	recordFinding func(usageanomaly.Finding),
+) {
+	shouldRecord, shouldWarn := true, true
+	if common.RedisEnabled && common.RDB != nil && userID > 0 {
+		ctx, cancel := context.WithTimeout(c.Request.Context(), 150*time.Millisecond)
+		defer cancel()
+		base := "req_guard:alert:{" + strconv.Itoa(userID) + "}:" + truncateRunes(reason, 32)
+		res, err := requestGuardAlertThrottleScript.Run(ctx, common.RDB, []string{base + ":event", base + ":log"}).Int64Slice()
+		if err == nil && len(res) == 2 {
+			shouldRecord = res[0] == 1
+			shouldWarn = res[1] == 1
+		}
+	}
+
+	evidence := map[string]any{
+		"rule":     usageanomaly.RuleRequestGuard,
+		"action":   action,
+		"reason":   reason,
+		"user_id":  userID,
+		"token_id": tokenID,
+		"model":    truncateRunes(modelName, 128),
+		"protocol": format,
+		"group":    resolveRequestGuardGroup(c),
+	}
+	if shouldWarn {
+		line, _ := common.Marshal(evidence)
+		logger.LogWarn(c, string(line))
+	}
+	if shouldRecord && recordFinding != nil && userID > 0 {
+		now := time.Now().Unix()
+		evidence["node"] = common.NodeName
+		recordFinding(usageanomaly.Finding{
+			UserID:      userID,
+			Username:    common.GetContextKeyString(c, constant.ContextKeyUserName),
+			Rule:        usageanomaly.RuleRequestGuard,
+			Severity:    usageanomaly.SeverityWarn,
+			WindowStart: now - 60,
+			WindowEnd:   now,
+			Evidence:    evidence,
+			Summary:     fmt.Sprintf("请求风控触发 %s（%s），令牌 #%d，%s", reason, action, tokenID, format),
+			DedupeKey:   fmt.Sprintf("request_guard:%d:%s:%d", userID, truncateRunes(reason, 32), now),
+		})
+	}
+}
+
+func enqueueRequestGuardFinding(f usageanomaly.Finding) {
+	if model.DB == nil {
+		return
+	}
+	gopool.Go(func() {
+		monitor := usageAnomalyMonitor{cfg: usageAnomalyBaseConfig()}
+		if err := monitor.persistAndNotify(time.Now(), []usageanomaly.Finding{f}); err != nil {
+			common.SysError("request_guard: " + err.Error())
+		}
+	})
+}
+
+func (n *usageAnomalyNotifier) notifyRequestGuard(ev *model.UsageAnomalyEvent, evidence map[string]any, loc *time.Location) {
+	status := model.UsageAnomalyNotifySkipped
+	var notifiedAt int64
+	if n.enabled() {
+		text := fmt.Sprintf("🛡️ 请求风控拦截 · %v\n原因：%v\n用户：%s (#%d)\n令牌：#%v\n分组：%v\n模型：%v\n协议：%v\n节点：%v\n时间：%s",
+			evidence["action"], evidence["reason"], ev.Username, ev.UserId,
+			evidence["token_id"], evidence["group"], evidence["model"], evidence["protocol"],
+			evidence["node"], time.Unix(ev.WindowEnd, 0).In(loc).Format("2006-01-02 15:04:05 -07:00"))
+		if err := n.send([]string{text}); err != nil {
+			status = model.UsageAnomalyNotifyFailed
+			common.SysError("request_guard: telegram: " + err.Error())
+		} else {
+			status = model.UsageAnomalyNotifySent
+			notifiedAt = time.Now().Unix()
+		}
+	}
+	if err := model.UpdateUsageAnomalyNotify(ev.Id, status, notifiedAt); err != nil {
+		common.SysError("request_guard: update notification status: " + err.Error())
+	}
+}
+
+func matchSubstring(target string, patterns []string) string {
+	if target == "" || len(patterns) == 0 {
+		return ""
+	}
+	for _, p := range patterns {
+		if strings.Contains(target, p) {
+			return p
+		}
+	}
+	return ""
+}
+
+func hasAnyPrefix(target string, prefixes []string) bool {
+	if target == "" || len(prefixes) == 0 {
+		return false
+	}
+	for _, p := range prefixes {
+		if strings.HasPrefix(target, p) {
+			return true
+		}
+	}
+	return false
+}
+
+func hasTag(tags []string, target string) bool {
+	for _, t := range tags {
+		if t == target {
+			return true
+		}
+	}
+	return false
+}
+
+func hasNonEmpty502RiskShape(tags []string) bool {
+	for _, t := range tags {
+		if t != "recent_empty_502" {
+			return true
+		}
+	}
+	return false
+}

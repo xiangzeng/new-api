@@ -67,6 +67,7 @@ var usageAnomalyRuleLabels = map[usageanomaly.Rule]string{
 	usageanomaly.RuleRPMSpike:     "RPM 暴涨",
 	usageanomaly.RuleDistillLike:  "请求像蒸馏",
 	usageanomaly.RuleAntiDistill:  "蒸馏式请求超限",
+	usageanomaly.RuleRequestGuard: "请求风控拦截",
 	usageanomaly.RuleDailySpike:   "当日多花",
 	usageanomaly.RuleWindowSpike:  "短时用量突增",
 	usageanomaly.RuleModelShift:   "模型结构突变",
@@ -334,7 +335,8 @@ func (m *usageAnomalyMonitor) run(now time.Time) error {
 func (m *usageAnomalyMonitor) persistAndNotify(now time.Time, findings []usageanomaly.Finding) error {
 	// 仅周期扫描需要判断是否首次补记历史事件。实时拦截不查全表，也不静默第一条。
 	bootstrap := false
-	if len(findings) != 1 || findings[0].Rule != usageanomaly.RuleAntiDistill {
+	isRealtimeRule := len(findings) == 1 && (findings[0].Rule == usageanomaly.RuleAntiDistill || findings[0].Rule == usageanomaly.RuleRequestGuard)
+	if !isRealtimeRule {
 		existing, err := model.CountUsageAnomalyEvents()
 		if err != nil {
 			return fmt.Errorf("count events: %w", err)
@@ -377,6 +379,10 @@ func (m *usageAnomalyMonitor) persistAndNotify(now time.Time, findings []usagean
 		if f.Rule == usageanomaly.RuleAntiDistill {
 			// 插入成功的节点独占本次通知，不套用周期扫描的级别和冷却策略。
 			notifier.notifyDistill(ev, f.Evidence, cfg.Location)
+			continue
+		}
+		if f.Rule == usageanomaly.RuleRequestGuard {
+			notifier.notifyRequestGuard(ev, f.Evidence, cfg.Location)
 			continue
 		}
 		common.SysLog(fmt.Sprintf("usage anomaly [%s] %s %s: %s", f.Severity, f.Rule, f.Username, f.Summary))

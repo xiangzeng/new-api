@@ -58,6 +58,7 @@ var auditContentTemplates = map[string]string{
 	"usage_anomaly.false_positive": "Marked usage alert #${id} for ${username} as a false positive",
 	"usage_anomaly.reopen":         "Reopened usage alert #${id} for ${username}",
 	"usage_anomaly.config_update":  "Updated usage alert rules (${count} changes)",
+	"request_guard.config_update":  "Updated request guard rules (enabled=${enabled}, mode=${mode}, policies=${source_policies})",
 
 	"subscription.plan_reset":      "Reset active subscriptions for plan ${plan_id}",
 	"subscription.user_plan_reset": "Reset active plan ${plan_id} subscriptions for user ${target_user_id}",

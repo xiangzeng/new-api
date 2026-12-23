@@ -58,7 +58,7 @@ func CountUsageAnomalyEvents() (int64, error) {
 
 // InsertUsageAnomalyEventIfAbsent 按 DedupeKey 插入；已存在时返回 false。
 func InsertUsageAnomalyEventIfAbsent(ev *UsageAnomalyEvent) (bool, error) {
-	if ev.Rule != string(usageanomaly.RuleAntiDistill) {
+	if ev.Rule != string(usageanomaly.RuleAntiDistill) && ev.Rule != string(usageanomaly.RuleRequestGuard) {
 		return insertUsageAnomalyEvent(DB, ev)
 	}
 	// 两地 Redis 独立，按用户锁串行化首次写入，避免跨节点或跨整十分钟边界重复告警。

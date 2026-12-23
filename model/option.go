@@ -213,6 +213,9 @@ func validateOptionValue(key string, value string) error {
 	if key == operation_setting.ToolPriceOptionKey {
 		return operation_setting.ValidateToolPricesJSON(value)
 	}
+	if key == operation_setting.RequestGuardOptionKey {
+		return operation_setting.ValidateRequestGuardConfigJSON(value)
+	}
 	if key == "MaxTokenAutoGroups" {
 		return setting.ValidateMaxTokenAutoGroups(value)
 	}
@@ -619,6 +622,12 @@ func updateOptionMap(key string, value string) (err error) {
 func handleConfigUpdate(key, value string) bool {
 	if key == operation_setting.ToolPriceOptionKey {
 		operation_setting.LoadToolPricesFromJSONString(value)
+		return true
+	}
+	if key == operation_setting.RequestGuardOptionKey {
+		if err := operation_setting.LoadRequestGuardConfigFromJSONString(value); err != nil {
+			common.SysError("failed to load request guard config: " + err.Error())
+		}
 		return true
 	}
 

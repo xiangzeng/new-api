@@ -389,6 +389,13 @@ func SetApiRouter(router *gin.Engine) {
 			usageAnomalyRoute.PUT("/config", middleware.RootAuth(), controller.UpdateUsageAnomalyConfig)
 		}
 
+		requestGuardRoute := apiRouter.Group("/request_guard")
+		requestGuardRoute.Use(middleware.AdminAuth())
+		{
+			requestGuardRoute.GET("/config", controller.GetRequestGuardConfig)
+			requestGuardRoute.PUT("/config", middleware.RootAuth(), controller.UpdateRequestGuardConfig)
+		}
+
 		invitationRoute := apiRouter.Group("/invitation")
 		invitationRoute.Use(middleware.AdminAuth())
 		{

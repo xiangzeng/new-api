@@ -78,8 +78,9 @@ const (
 	RuleNewIPLogin  Rule = "new_ip_login"
 	RuleKeyView     Rule = "key_view_after_new_ip"
 	RuleRPMSpike    Rule = "rpm_spike"
-	RuleDistillLike Rule = "distill_like"
-	RuleAntiDistill Rule = "anti_distill"
+	RuleDistillLike  Rule = "distill_like"
+	RuleAntiDistill  Rule = "anti_distill"
+	RuleRequestGuard Rule = "request_guard"
 	// RuleTakeover 用量异常（多花 / RPM 暴涨）与换人迹象同时出现，疑似账号或 Key 被盗用。
 	RuleTakeover Rule = "takeover"
 	// RuleConfigChange 有人改了监测规则。固定 critical、必推，不受任何配置影响：
@@ -89,6 +90,9 @@ const (
 
 // ActionConfigUpdate 修改监测规则时写入的审计动作。
 const ActionConfigUpdate = "usage_anomaly.config_update"
+
+// ActionRequestGuardConfigUpdate 修改请求风控初筛规则时写入的审计动作。
+const ActionRequestGuardConfigUpdate = "request_guard.config_update"
 
 // ActionLevel 一类事件怎么处理：推送（warn）、只进看板（info）、不记录。
 type ActionLevel string

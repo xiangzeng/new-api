@@ -79,4 +79,8 @@ const (
 	// ContextKeyCascadeRetryHint marks that the failing channel has been isolated
 	// by the cascade breaker, so a client retry will be routed to another channel.
 	ContextKeyCascadeRetryHint ContextKey = "cascade_retry_hint"
+
+	// ContextKeyRequestGuardResult stores the Layer-0 RequestGuard evaluation
+	// summary on the gin.Context so consume/error logs and retry capping can reuse it.
+	ContextKeyRequestGuardResult ContextKey = "request_guard_result"
 )

@@ -214,6 +214,7 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
 	if service.CascadeEnabled() {
 		maxRetryTimes = service.GetCascadeMaxRetryTimes(c, relayInfo.TokenGroup, relayInfo.OriginModelName, c.Request.URL.Path)
 	}
+	empty502Count := 0
 
 	for ; retryParam.GetRetry() <= maxRetryTimes; retryParam.IncreaseRetry() {
 		relayInfo.RetryIndex = retryParam.GetRetry()
@@ -293,10 +294,26 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
 		newAPIError = service.NormalizeViolationFeeError(newAPIError)
 		relayInfo.LastError = newAPIError
 
+		isEmptyCompletion502 := service.IsUpstreamEmptyCompletionError(newAPIError, relayInfo.UpstreamEmptyCompletion)
+		empty502RetryCapped := false
+		if isEmptyCompletion502 {
+			empty502Count++
+			service.RecordEmptyCompletion502(c, channel.Id, relayInfo.OriginModelName)
+			if maxEmptyRetries := service.MaxEmptyCompletion502Retries(c); maxEmptyRetries >= 0 && empty502Count > maxEmptyRetries {
+				empty502RetryCapped = true
+				service.MarkRequestGuardEmpty502RetryCapped(c)
+				logger.LogWarn(c, fmt.Sprintf("request_guard: empty completion 502 retry capped at %d (max=%d), stop retrying channel #%d", empty502Count, maxEmptyRetries, channel.Id))
+			}
+		}
+
 		processChannelError(c, *types.NewChannelError(channel.Id, channel.Type, channel.Name, channel.ChannelInfo.IsMultiKey, common.GetContextKeyString(c, constant.ContextKeyChannelKey), channel.GetAutoBan()), newAPIError)
 
 		// 请求级排除：本次请求内不再重选已失败的渠道
 		retryParam.AddExcludedChannel(channel.Id)
+
+		if empty502RetryCapped {
+			break
+		}
 
 		// 上游空完成：处理器把上游块全部扣下了，客户端只收到过保活 ping，可以在同一个流上换渠道重放。
 		// 客户端已经断开就没必要再试。
@@ -539,6 +556,7 @@ func processChannelError(c *gin.Context, channelError types.ChannelError, err *t
 			adminInfo["multi_key_index"] = common.GetContextKeyInt(c, constant.ContextKeyChannelMultiKeyIndex)
 		}
 		service.AppendChannelAffinityAdminInfo(c, adminInfo)
+		service.AppendRequestGuardAdminInfo(c, adminInfo)
 		logContent := err.MaskSensitiveErrorWithStatusCode()
 		if rewritten := service.RewriteUpstreamAccountInsufficientError(err); rewritten != err {
 			// 用户日志页只显示改写后的提示，上游原文仅管理员可见
