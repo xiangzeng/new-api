@@ -165,4 +165,39 @@ func TestRequestGuardConfigAPIValidatesAuditsAndBlocksGenericOption(t *testing.T
 	updatedOther := performRequestGuardConfigUpdate(t, `{"second_stage_enabled":true,"second_stage_mode":"enforce"}`)
 	require.Equal(t, true, updatedOther["success"], updatedOther["message"])
 	assert.Equal(t, secretKey, operation_setting.GetRequestGuardJevApiKey())
+
+	// 8. 短期抽样取证 TTL 与 Jev 自定义知识库规则校验
+	badTTL := performRequestGuardConfigUpdate(t, `{"second_stage_evidence_ttl_seconds":60}`)
+	assert.Equal(t, false, badTTL["success"])
+	assert.Contains(t, badTTL["message"], "second_stage_evidence_ttl_seconds")
+
+	badRuleDim := performRequestGuardConfigUpdate(t, `{"second_stage_custom_rules":[{"dimension":"unknown","polarity":"false","text":"safe","enabled":true}]}`)
+	assert.Equal(t, false, badRuleDim["success"])
+	assert.Contains(t, badRuleDim["message"], "invalid dimension")
+
+	badRulePol := performRequestGuardConfigUpdate(t, `{"second_stage_custom_rules":[{"dimension":"bulk_distillation_task","polarity":"maybe","text":"safe","enabled":true}]}`)
+	assert.Equal(t, false, badRulePol["success"])
+	assert.Contains(t, badRulePol["message"], "invalid polarity")
+
+	tooMany := make([]string, 0, 21)
+	for i := 0; i < 21; i++ {
+		tooMany = append(tooMany, `{"dimension":"bulk_distillation_task","polarity":"false","text":"ok","enabled":true}`)
+	}
+	badTooMany := performRequestGuardConfigUpdate(t, `{"second_stage_custom_rules":[`+strings.Join(tooMany, ",")+`]}`)
+	assert.Equal(t, false, badTooMany["success"])
+	assert.Contains(t, badTooMany["message"], "exceeds max 20")
+
+	validRules := performRequestGuardConfigUpdate(t, `{
+		"second_stage_evidence_sampling_enabled": true,
+		"second_stage_evidence_ttl_seconds": 3600,
+		"second_stage_custom_rules": [
+			{"id":"r1","dimension":"bulk_distillation_task","polarity":"false","text":"单轮报错翻译属于正常开发","enabled":true}
+		]
+	}`)
+	require.Equal(t, true, validRules["success"], validRules["message"])
+	compiled := operation_setting.GetRequestGuardConfig()
+	assert.True(t, compiled.Config.SecondStageEvidenceSamplingEnabled)
+	assert.Equal(t, 3600, compiled.Config.SecondStageEvidenceTTLSeconds)
+	require.Len(t, compiled.EnabledJevCustomRules, 1)
+	assert.NotEmpty(t, compiled.JevCriteriaHash)
 }

@@ -396,6 +396,7 @@ func SetApiRouter(router *gin.Engine) {
 			requestGuardRoute.PUT("/config", middleware.RootAuth(), controller.UpdateRequestGuardConfig)
 			requestGuardRoute.GET("/overview", controller.GetRequestGuardOverview)
 			requestGuardRoute.GET("/events", controller.GetRequestGuardEvents)
+			requestGuardRoute.GET("/events/:request_id/evidence", middleware.RootAuth(), controller.GetRequestGuardEventEvidence)
 			requestGuardRoute.POST("/jev/test", controller.TestRequestGuardJev)
 			requestGuardRoute.POST("/quick_action", middleware.RootAuth(), controller.QuickActionRequestGuard)
 		}

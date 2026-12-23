@@ -20,6 +20,8 @@ import { useMutation, useQueryClient } from '@tanstack/react-query'
 import {
   ArrowDown,
   ArrowUp,
+  BookOpen,
+  Clock,
   KeyRound,
   Lock,
   PlugZap,
@@ -65,6 +67,8 @@ import {
 import type {
   RequestGuardConfig,
   RequestGuardConfigData,
+  RequestGuardDimensionKey,
+  RequestGuardJevCustomRule,
   RequestGuardJevProviderView,
   RequestGuardMode,
   RequestGuardPolicyAction,
@@ -76,6 +80,8 @@ import { cn } from '@/lib/utils'
 interface GuardConfigPanelProps {
   configData?: RequestGuardConfigData
   loading: boolean
+  focusTarget?: 'kb' | null
+  onFocusHandled?: () => void
 }
 
 type ConfigSubTab =
@@ -122,6 +128,8 @@ function toProviderDrafts(
 export function GuardConfigPanel({
   configData,
   loading,
+  focusTarget,
+  onFocusHandled,
 }: GuardConfigPanelProps) {
   const { t } = useTranslation()
   const queryClient = useQueryClient()
@@ -136,6 +144,12 @@ export function GuardConfigPanel({
   const [jevKeyInput, setJevKeyInput] = useState('')
   const [clearJevKey, setClearJevKey] = useState(false)
   const [dirty, setDirty] = useState(false)
+  const [newRuleDim, setNewRuleDim] =
+    useState<RequestGuardDimensionKey>('bulk_distillation_task')
+  const [newRulePolarity, setNewRulePolarity] = useState<'false' | 'true'>(
+    'false'
+  )
+  const [newRuleText, setNewRuleText] = useState('')
 
   const canEdit = Boolean(configData?.can_edit)
   const serverConfig = configData?.config
@@ -161,6 +175,20 @@ export function GuardConfigPanel({
       setProviderDrafts(toProviderDrafts(serverProviders))
     }
   }, [serverProviders, providersDirty])
+
+  useEffect(() => {
+    if (focusTarget === 'kb') {
+      setSubTab('jev')
+      const timer = window.setTimeout(() => {
+        document
+          .querySelector('#guard-kb-section')
+          ?.scrollIntoView({ behavior: 'smooth', block: 'center' })
+        onFocusHandled?.()
+      }, 80)
+      return () => window.clearTimeout(timer)
+    }
+    return undefined
+  }, [focusTarget, onFocusHandled])
 
   const saveMutation = useMutation({
     mutationFn: () => {
@@ -377,11 +405,58 @@ export function GuardConfigPanel({
     setDirty(true)
   }
 
+  const customRules = draft.second_stage_custom_rules ?? []
+
+  const handleAddCustomRule = () => {
+    if (!canEdit) return
+    const text = newRuleText.trim()
+    if (!text) return
+    if (customRules.length >= 20) {
+      toast.error(t('Up to 20 AI knowledge rules are allowed'))
+      return
+    }
+    const nextRule: RequestGuardJevCustomRule = {
+      id: `rule-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+      dimension: newRuleDim,
+      polarity: newRulePolarity,
+      text,
+      enabled: true,
+    }
+    patch('second_stage_custom_rules', [...customRules, nextRule])
+    setNewRuleText('')
+  }
+
+  const handleToggleCustomRule = (id: string) => {
+    if (!canEdit) return
+    patch(
+      'second_stage_custom_rules',
+      customRules.map((r) => (r.id === id ? { ...r, enabled: !r.enabled } : r))
+    )
+  }
+
+  const handleDeleteCustomRule = (id: string) => {
+    if (!canEdit) return
+    patch(
+      'second_stage_custom_rules',
+      customRules.filter((r) => r.id !== id)
+    )
+  }
+
   const hasPendingChanges =
     dirty || providersDirty || Boolean(jevKeyInput.trim()) || clearJevKey
 
   return (
     <div className='space-y-3 sm:space-y-4'>
+      {/* Plain intro banner */}
+      <div className='bg-muted/30 rounded-lg border px-3.5 py-2.5 text-xs text-muted-foreground sm:px-4'>
+        <strong className='text-foreground'>
+          {t('Advanced Configuration')}
+        </strong>{' '}
+        {t(
+          'Professional parameters are kept here to keep the main overview clean: AI upstream failover keys, AI judgment knowledge base, short-term sampling switch, 4-dimension limits, whitelist/blacklist, and 502 retry rules.'
+        )}
+      </div>
+
       {/* Top toolbar */}
       <div className='flex flex-wrap items-center justify-between gap-2 rounded-lg border px-3 py-2.5 sm:px-4'>
         <Tabs
@@ -460,7 +535,231 @@ export function GuardConfigPanel({
 
       {/* Sub-tab 1: Jev Second-Stage & 4-Dimension Thresholds */}
       {subTab === 'jev' && (
-        <div className='grid gap-4 lg:grid-cols-12'>
+        <div className='space-y-4'>
+          {/* Knowledge Base & Short-term Sampling Cards */}
+          <div className='grid gap-4 lg:grid-cols-12'>
+            {/* AI Judgment Knowledge Base */}
+            <div
+              id='guard-kb-section'
+              className='space-y-3 rounded-lg border p-4 lg:col-span-7'
+            >
+              <div className='flex flex-wrap items-center justify-between gap-2'>
+                <div className='flex items-center gap-2'>
+                  <BookOpen className='size-4 text-primary' />
+                  <h3 className='text-sm font-semibold'>
+                    {t('AI Knowledge Base (Hot-Reload Rules)')}
+                  </h3>
+                </div>
+                <div className='flex items-center gap-1.5'>
+                  <Badge variant='outline' className='text-[11px] tabular-nums'>
+                    {customRules.length} / 20
+                  </Badge>
+                  <Badge variant='secondary' className='text-[11px]'>
+                    {t('Auto cache refresh')}
+                  </Badge>
+                </div>
+              </div>
+              <p className='text-muted-foreground text-xs leading-relaxed'>
+                {t(
+                  'Whenever human review finds a false alarm or a new abuse template, add a concise rule here. Changing rules automatically refreshes Jev cache versioning across both nodes.'
+                )}
+              </p>
+
+              <div className='space-y-2'>
+                {customRules.length === 0 ? (
+                  <div className='text-muted-foreground rounded-md border border-dashed px-3 py-4 text-center text-xs'>
+                    {t('No custom AI rules yet. Default Jev criteria are active.')}
+                  </div>
+                ) : (
+                  customRules.map((rule) => {
+                    const dimMeta = REQUEST_GUARD_DIMENSIONS.find(
+                      (d) => d.key === rule.dimension
+                    )
+                    return (
+                      <div
+                        key={rule.id}
+                        className={cn(
+                          'bg-muted/20 flex items-center justify-between gap-2 rounded-md border px-3 py-2 text-xs',
+                          !rule.enabled && 'opacity-60'
+                        )}
+                      >
+                        <div className='flex min-w-0 flex-1 flex-wrap items-center gap-2'>
+                          <Badge
+                            variant={
+                              rule.polarity === 'true'
+                                ? 'destructive'
+                                : 'secondary'
+                            }
+                            className='shrink-0 text-[10px]'
+                          >
+                            {t(dimMeta?.shortLabelKey ?? rule.dimension)} ·{' '}
+                            {rule.polarity === 'true'
+                              ? t('Mark Violation')
+                              : t('Mark Safe')}
+                          </Badge>
+                          <span className='min-w-0 break-words'>{rule.text}</span>
+                        </div>
+                        {canEdit && (
+                          <div className='flex shrink-0 items-center gap-2'>
+                            <Switch
+                              checked={rule.enabled}
+                              onCheckedChange={() =>
+                                handleToggleCustomRule(rule.id)
+                              }
+                            />
+                            <Button
+                              type='button'
+                              variant='ghost'
+                              size='icon'
+                              className='size-7'
+                              aria-label={t('Delete rule')}
+                              onClick={() => handleDeleteCustomRule(rule.id)}
+                            >
+                              <Trash2 className='size-3.5 text-muted-foreground' />
+                            </Button>
+                          </div>
+                        )}
+                      </div>
+                    )
+                  })
+                )}
+              </div>
+
+              {canEdit && (
+                <div className='flex flex-col gap-2 border-t pt-3 sm:flex-row sm:items-center'>
+                  <NativeSelect
+                    size='sm'
+                    aria-label={t('Risk dimension')}
+                    value={newRuleDim}
+                    onChange={(e) =>
+                      setNewRuleDim(e.target.value as RequestGuardDimensionKey)
+                    }
+                  >
+                    {REQUEST_GUARD_DIMENSIONS.map((d) => (
+                      <NativeSelectOption key={d.key} value={d.key}>
+                        {t(d.shortLabelKey)}
+                      </NativeSelectOption>
+                    ))}
+                  </NativeSelect>
+                  <NativeSelect
+                    size='sm'
+                    aria-label={t('Polarity')}
+                    value={newRulePolarity}
+                    onChange={(e) =>
+                      setNewRulePolarity(e.target.value as 'false' | 'true')
+                    }
+                  >
+                    <NativeSelectOption value='false'>
+                      {t('Mark Safe (Reduce false alarms)')}
+                    </NativeSelectOption>
+                    <NativeSelectOption value='true'>
+                      {t('Mark Violation (Catch abuse)')}
+                    </NativeSelectOption>
+                  </NativeSelect>
+                  <Input
+                    className='h-7 flex-1 text-xs'
+                    maxLength={240}
+                    placeholder={t(
+                      'e.g. Single-turn stack trace translation is normal coding'
+                    )}
+                    value={newRuleText}
+                    onChange={(e) => setNewRuleText(e.target.value)}
+                  />
+                  <Button
+                    type='button'
+                    size='sm'
+                    variant='outline'
+                    className='h-7 shrink-0 gap-1 text-xs'
+                    disabled={!newRuleText.trim() || customRules.length >= 20}
+                    onClick={handleAddCustomRule}
+                  >
+                    <Plus className='size-3.5' />
+                    {t('Add Rule')}
+                  </Button>
+                </div>
+              )}
+            </div>
+
+            {/* Short-term Evidence Sampling Card */}
+            <div className='space-y-3 rounded-lg border p-4 lg:col-span-5'>
+              <div className='flex flex-wrap items-center justify-between gap-2'>
+                <div className='flex items-center gap-2'>
+                  <Clock className='size-4 text-amber-500' />
+                  <h3 className='text-sm font-semibold'>
+                    {t('Short-Term Sample Excerpting')}
+                  </h3>
+                </div>
+                <Badge
+                  variant={
+                    draft.second_stage_evidence_sampling_enabled
+                      ? 'default'
+                      : 'secondary'
+                  }
+                  className='text-[11px]'
+                >
+                  {draft.second_stage_evidence_sampling_enabled
+                    ? t('On (Auto-expires)')
+                    : t('Off')}
+                </Badge>
+              </div>
+              <p className='text-muted-foreground text-xs leading-relaxed'>
+                {t(
+                  'Turn on temporarily while tuning AI rules. Only blocked or high-risk request excerpts (max 4KB) are held in the handling node’s local Redis and auto-deleted when TTL expires. Never stored in PostgreSQL; Root only.'
+                )}
+              </p>
+
+              <div className='flex items-center justify-between gap-2 rounded-md border px-3 py-2'>
+                <Label htmlFor='rg-evidence-enabled' className='text-xs'>
+                  {t('Enable temporary sampling')}
+                </Label>
+                <Switch
+                  id='rg-evidence-enabled'
+                  checked={Boolean(
+                    draft.second_stage_evidence_sampling_enabled
+                  )}
+                  disabled={!canEdit}
+                  onCheckedChange={(v) =>
+                    patch('second_stage_evidence_sampling_enabled', v)
+                  }
+                />
+              </div>
+
+              <div className='flex items-center justify-between gap-2'>
+                <Label htmlFor='rg-evidence-ttl' className='text-xs'>
+                  {t('Auto-delete after')}
+                </Label>
+                <NativeSelect
+                  id='rg-evidence-ttl'
+                  size='sm'
+                  disabled={!canEdit}
+                  value={String(
+                    draft.second_stage_evidence_ttl_seconds ?? 86400
+                  )}
+                  onChange={(e) =>
+                    patch(
+                      'second_stage_evidence_ttl_seconds',
+                      Number.parseInt(e.target.value, 10) || 86400
+                    )
+                  }
+                >
+                  <NativeSelectOption value='3600'>
+                    {t('1 hour')}
+                  </NativeSelectOption>
+                  <NativeSelectOption value='21600'>
+                    {t('6 hours')}
+                  </NativeSelectOption>
+                  <NativeSelectOption value='43200'>
+                    {t('12 hours')}
+                  </NativeSelectOption>
+                  <NativeSelectOption value='86400'>
+                    {t('24 hours')}
+                  </NativeSelectOption>
+                </NativeSelect>
+              </div>
+            </div>
+          </div>
+
+          <div className='grid gap-4 lg:grid-cols-12'>
           <div className='space-y-4 rounded-lg border p-4 lg:col-span-6'>
             <div className='flex items-center justify-between'>
               <h3 className='text-sm font-semibold'>
@@ -1176,6 +1475,7 @@ export function GuardConfigPanel({
                 </div>
               </div>
             </div>
+          </div>
           </div>
         </div>
       )}

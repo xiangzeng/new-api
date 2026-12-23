@@ -43,6 +43,7 @@ func GetRequestGuardConfig(c *gin.Context) {
 		"config":                 current,
 		"defaults":               operation_setting.DefaultRequestGuardConfig(),
 		"can_edit":               c.GetInt("role") >= common.RoleRootUser,
+		"node_name":              common.NodeName,
 		"jev_api_key_configured": operation_setting.HasRequestGuardJevApiKey(),
 		"jev_api_key_source":     operation_setting.RequestGuardJevApiKeySource(),
 		"jev_api_key_masked":     operation_setting.MaskRequestGuardJevApiKey(),
@@ -156,18 +157,21 @@ func UpdateRequestGuardConfig(c *gin.Context) {
 		return
 	}
 	recordManageAudit(c, usageanomaly.ActionRequestGuardConfigUpdate, map[string]interface{}{
-		"enabled":              compiled.Config.Enabled,
-		"mode":                 compiled.Config.Mode,
-		"source_policies":      len(compiled.Config.SourcePolicies),
-		"second_stage_enabled": compiled.Config.SecondStageEnabled,
-		"second_stage_mode":    compiled.Config.SecondStageMode,
-		"jev_api_key_action":   keyAction,
-		"jev_providers_action": providersAction,
+		"enabled":                   compiled.Config.Enabled,
+		"mode":                      compiled.Config.Mode,
+		"source_policies":           len(compiled.Config.SourcePolicies),
+		"second_stage_enabled":      compiled.Config.SecondStageEnabled,
+		"second_stage_mode":         compiled.Config.SecondStageMode,
+		"jev_api_key_action":        keyAction,
+		"jev_providers_action":      providersAction,
+		"evidence_sampling_enabled": compiled.Config.SecondStageEvidenceSamplingEnabled,
+		"custom_rules_count":        len(compiled.Config.SecondStageCustomRules),
 	})
 	latestCfg := operation_setting.GetRequestGuardConfig().Config
 	common.ApiSuccess(c, gin.H{
 		"config":                 latestCfg,
 		"can_edit":               true,
+		"node_name":              common.NodeName,
 		"jev_api_key_configured": operation_setting.HasRequestGuardJevApiKey(),
 		"jev_api_key_source":     operation_setting.RequestGuardJevApiKeySource(),
 		"jev_api_key_masked":     operation_setting.MaskRequestGuardJevApiKey(),
@@ -228,6 +232,7 @@ func GetRequestGuardOverview(c *gin.Context) {
 		"second_stage_enabled":   cfg.SecondStageEnabled,
 		"second_stage_mode":      cfg.SecondStageMode,
 		"can_edit":               c.GetInt("role") >= common.RoleRootUser,
+		"node_name":              common.NodeName,
 		"jev_api_key_configured": operation_setting.HasRequestGuardJevApiKey(),
 		"jev_api_key_source":     operation_setting.RequestGuardJevApiKeySource(),
 		"jev_api_key_masked":     operation_setting.MaskRequestGuardJevApiKey(),
@@ -568,6 +573,32 @@ func QuickActionRequestGuard(c *gin.Context) {
 	})
 }
 
+// GetRequestGuardEventEvidence GET /api/request_guard/events/:request_id/evidence
+// 仅超级管理员可查看；从本机 Redis 读取短期抽样片段（TTL 自动销毁，不入永久库）。
+func GetRequestGuardEventEvidence(c *gin.Context) {
+	if c.GetInt("role") < common.RoleRootUser {
+		common.ApiErrorMsg(c, "仅超级管理员可查看抽样取证片段")
+		return
+	}
+	requestID := strings.TrimSpace(c.Param("request_id"))
+	if requestID == "" || len(requestID) > 64 {
+		common.ApiErrorMsg(c, "invalid request_id")
+		return
+	}
+	cfg := operation_setting.GetRequestGuardConfig().Config
+	sample, found, err := service.GetRequestGuardEvidenceSample(c.Request.Context(), requestID)
+	if err != nil {
+		common.ApiError(c, err)
+		return
+	}
+	common.ApiSuccess(c, gin.H{
+		"available":        found,
+		"sampling_enabled": cfg.SecondStageEvidenceSamplingEnabled,
+		"current_node":     common.NodeName,
+		"sample":           sample,
+	})
+}
+
 func cloneRequestGuardConfig(cfg operation_setting.RequestGuardConfig) operation_setting.RequestGuardConfig {
 	cfg.ExemptUserIDs = append([]int(nil), cfg.ExemptUserIDs...)
 	cfg.ExemptTokenIDs = append([]int(nil), cfg.ExemptTokenIDs...)
@@ -577,6 +608,7 @@ func cloneRequestGuardConfig(cfg operation_setting.RequestGuardConfig) operation
 	cfg.SecondStageFailClosedGroups = append([]string(nil), cfg.SecondStageFailClosedGroups...)
 	cfg.SecondStageFailClosedTokenIDs = append([]int(nil), cfg.SecondStageFailClosedTokenIDs...)
 	cfg.SecondStageFailClosedUserIDs = append([]int(nil), cfg.SecondStageFailClosedUserIDs...)
+	cfg.SecondStageCustomRules = append([]operation_setting.RequestGuardJevCustomRule(nil), cfg.SecondStageCustomRules...)
 	return cfg
 }
 

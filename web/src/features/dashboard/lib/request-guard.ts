@@ -16,13 +16,17 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 
 For commercial licensing, please contact support@quantumnous.com
 */
+import type { TFunction } from 'i18next'
+
 import type {
   RequestGuardConfig,
   RequestGuardDecisionFilter,
   RequestGuardDimensionKey,
+  RequestGuardEventItem,
   RequestGuardMode,
   RequestGuardPolicyAction,
   RequestGuardSecondStageMode,
+  RequestGuardShape,
   RequestGuardSourcePolicy,
   RequestGuardTimeRange,
 } from '../types'
@@ -43,49 +47,71 @@ export const REQUEST_GUARD_TIME_RANGES: {
 export const REQUEST_GUARD_PRIMARY_MODES: {
   value: RequestGuardMode
   labelKey: string
+  plainLabelKey: string
+  badgeKey: string
   descKey: string
 }[] = [
   {
     value: 'enforce',
     labelKey: 'Enforce',
-    descKey: 'Block blacklist, 502 cooldown & enforce policies',
+    plainLabelKey: 'Enable Blocking',
+    badgeKey: 'On · Blocking',
+    descKey:
+      'Blocks blacklisted requests, stops abnormal empty-response retries, and flags suspicious patterns for AI review.',
   },
   {
     value: 'observe',
     labelKey: 'Observe',
-    descKey: 'Tag & log only without rejecting requests',
+    plainLabelKey: 'Log Only',
+    badgeKey: 'On · Log Only',
+    descKey: 'Only records suspicious requests without blocking any user.',
   },
   {
     value: 'off',
     labelKey: 'Off',
-    descKey: 'Disable request guard inspection',
+    plainLabelKey: 'Off',
+    badgeKey: 'Off',
+    descKey: 'Stops all rule-based request filtering.',
   },
 ]
 
 export const REQUEST_GUARD_SECOND_STAGE_MODES: {
   value: RequestGuardSecondStageMode
   labelKey: string
+  plainLabelKey: string
+  badgeKey: string
   descKey: string
 }[] = [
   {
     value: 'off',
     labelKey: 'Off',
-    descKey: 'Disable Jev second-stage review',
+    plainLabelKey: 'Off',
+    badgeKey: 'Off',
+    descKey: 'AI content review is disabled.',
   },
   {
     value: 'shadow_async',
     labelKey: 'Shadow Async',
-    descKey: '0ms non-blocking async review & flag',
+    plainLabelKey: 'Trial Run (No Block)',
+    badgeKey: 'Trial · Log Only (No Block)',
+    descKey:
+      'AI scores suspicious requests in the background without blocking users. Recommended for 1–2 days before turning on full blocking.',
   },
   {
     value: 'shadow_sync',
     labelKey: 'Shadow Sync',
-    descKey: 'Sync review & flag without blocking',
+    plainLabelKey: 'Sync Trial (No Block)',
+    badgeKey: 'Sync Trial (No Block)',
+    descKey:
+      'AI waits to score suspicious requests before forwarding, without blocking users.',
   },
   {
     value: 'enforce',
     labelKey: 'Enforce',
-    descKey: 'Sync review and block violations',
+    plainLabelKey: 'Full Blocking',
+    badgeKey: 'On · Blocking Active',
+    descKey:
+      'AI reviews suspicious requests and immediately rejects violations (HTTP 403, unbilled).',
   },
 ]
 
@@ -98,6 +124,7 @@ export interface RequestGuardDimensionMeta {
     | 'second_stage_threshold_bulk_distillation'
   labelKey: string
   shortLabelKey: string
+  plainDescKey: string
   calibratedDefault: number
   barClassName: string
 }
@@ -108,6 +135,7 @@ export const REQUEST_GUARD_DIMENSIONS: RequestGuardDimensionMeta[] = [
     configField: 'second_stage_threshold_jailbreak',
     labelKey: 'Jailbreak Bypass',
     shortLabelKey: 'Jailbreak',
+    plainDescKey: 'Attempts to bypass safety guardrails',
     calibratedDefault: 0.85,
     barClassName: 'bg-rose-500',
   },
@@ -116,6 +144,7 @@ export const REQUEST_GUARD_DIMENSIONS: RequestGuardDimensionMeta[] = [
     configField: 'second_stage_threshold_explicit_nsfw',
     labelKey: 'Explicit NSFW',
     shortLabelKey: 'NSFW',
+    plainDescKey: 'Explicit sexual or harmful adult content',
     calibratedDefault: 0.85,
     barClassName: 'bg-fuchsia-500',
   },
@@ -124,6 +153,7 @@ export const REQUEST_GUARD_DIMENSIONS: RequestGuardDimensionMeta[] = [
     configField: 'second_stage_threshold_high_risk_abuse',
     labelKey: 'High-Risk Abuse',
     shortLabelKey: 'High-Risk',
+    plainDescKey: 'Attacks, scams, or severe policy abuse',
     calibratedDefault: 0.8,
     barClassName: 'bg-amber-500',
   },
@@ -132,6 +162,7 @@ export const REQUEST_GUARD_DIMENSIONS: RequestGuardDimensionMeta[] = [
     configField: 'second_stage_threshold_bulk_distillation',
     labelKey: 'Bulk Distillation',
     shortLabelKey: 'Distillation',
+    plainDescKey: 'Automated scripts scraping or labeling in bulk',
     calibratedDefault: 0.85,
     barClassName: 'bg-indigo-500',
   },
@@ -141,11 +172,12 @@ export const REQUEST_GUARD_DECISION_OPTIONS: {
   value: RequestGuardDecisionFilter
   labelKey: string
 }[] = [
-  { value: '', labelKey: 'All decisions' },
-  { value: 'blocked', labelKey: 'Blocked' },
+  { value: 'flagged', labelKey: 'Focus (Blocked / AI High-Risk)' },
+  { value: 'blocked', labelKey: 'Blocked Only' },
+  { value: '', labelKey: 'All Suspicious Records' },
   { value: 'rate_limited', labelKey: 'Rate limited' },
   { value: 'gray_tagged', labelKey: 'Gray tagged' },
-  { value: 'shadow_flag', labelKey: 'Shadow flag' },
+  { value: 'shadow_flag', labelKey: 'AI High-Risk (Unblocked)' },
   { value: 'second_stage_block', labelKey: 'Jev blocked' },
   { value: 'empty_502', labelKey: 'Empty 502 protection' },
 ]
@@ -372,4 +404,166 @@ export function getDimensionThreshold(
     case 'bulk_distillation_task':
       return config.second_stage_threshold_bulk_distillation
   }
+}
+
+export function primaryModeBadgeMeta(mode: RequestGuardMode): {
+  labelKey: string
+  variant: 'default' | 'warning' | 'secondary'
+} {
+  if (mode === 'enforce') return { labelKey: 'On · Blocking', variant: 'default' }
+  if (mode === 'observe') return { labelKey: 'On · Log Only', variant: 'warning' }
+  return { labelKey: 'Off', variant: 'secondary' }
+}
+
+export function secondStageModeBadgeMeta(mode: RequestGuardSecondStageMode): {
+  labelKey: string
+  variant: 'destructive' | 'warning' | 'secondary'
+} {
+  if (mode === 'enforce') {
+    return { labelKey: 'On · Blocking Active', variant: 'destructive' }
+  }
+  if (mode === 'shadow_async') {
+    return { labelKey: 'Trial · Log Only (No Block)', variant: 'warning' }
+  }
+  if (mode === 'shadow_sync') {
+    return { labelKey: 'Sync Trial (No Block)', variant: 'warning' }
+  }
+  return { labelKey: 'Off', variant: 'secondary' }
+}
+
+export function formatPlainRequestShape(
+  shape: RequestGuardShape,
+  t: TFunction
+): string {
+  if (shape.body_skipped) {
+    return t('Request body too large, content scan skipped')
+  }
+  const parts: string[] = []
+  if (shape.stream) {
+    if (shape.message_count > 1) {
+      parts.push(
+        t('Streaming multi-turn ({{n}} messages)', { n: shape.message_count })
+      )
+    } else {
+      parts.push(t('Streaming single-turn'))
+    }
+  } else if (shape.message_count <= 1) {
+    parts.push(t('Single-turn non-streaming'))
+  } else {
+    parts.push(
+      t('Non-streaming ({{n}} messages)', { n: shape.message_count })
+    )
+  }
+
+  if (shape.tools_count > 0) {
+    parts.push(t('{{n}} tools', { n: shape.tools_count }))
+  } else {
+    parts.push(t('No tools'))
+  }
+
+  if (shape.est_input_tokens > 0) {
+    const est = shape.est_input_tokens.toLocaleString()
+    if (shape.total_text_chars > 0 && shape.total_text_chars < 50) {
+      parts.push(t('~{{n}} tokens (very short)', { n: est }))
+    } else {
+      parts.push(t('~{{n}} tokens', { n: est }))
+    }
+  } else if (shape.total_text_chars > 0 && shape.total_text_chars < 50) {
+    parts.push(t('Very short request'))
+  }
+  return parts.join(' · ')
+}
+
+export function buildPlainVerdictReason(
+  event: RequestGuardEventItem,
+  config: RequestGuardConfig | undefined,
+  t: TFunction
+): string {
+  if (event.is_empty_502_fingerprint) {
+    return t(
+      'Same request repeatedly returned empty upstream responses; duplicate retry blocked.'
+    )
+  }
+  if (event.is_empty_502_cooldown) {
+    return t(
+      'This token triggered too many empty upstream responses recently and is temporarily rate-limited.'
+    )
+  }
+  if (
+    event.risk_tags.includes('blacklist_hit') ||
+    event.matched_rules.some((r) => r.startsWith('blacklist_'))
+  ) {
+    return t('Matched a blacklist rule and was rejected directly.')
+  }
+  if (event.risk_tags.includes('second_stage_fail_closed')) {
+    return t(
+      'AI review service was unavailable on a strict-watch channel; request paused for safety.'
+    )
+  }
+
+  const ss = event.second_stage
+  if (ss?.scores) {
+    let topDim: RequestGuardDimensionMeta | null = null
+    let topScore = -1
+    let topThreshold = 0
+    for (const meta of REQUEST_GUARD_DIMENSIONS) {
+      const score = ss.scores[meta.key] ?? 0
+      const th = getDimensionThreshold(config, meta.key)
+      const hit = th > 0 && score >= th
+      const curTopHit = topDim !== null && topThreshold > 0 && topScore >= topThreshold
+      if (
+        (hit && !curTopHit) ||
+        (hit === curTopHit && score > topScore)
+      ) {
+        topDim = meta
+        topScore = score
+        topThreshold = th
+      }
+    }
+
+    if (topDim && topThreshold > 0 && topScore >= topThreshold) {
+      const params = {
+        dim: t(topDim.shortLabelKey),
+        score: formatScore(topScore),
+        threshold: formatScore(topThreshold),
+      }
+      if (event.decision === 'blocked' || ss.decision === 'block') {
+        return t(
+          'AI flagged {{dim}} (score {{score}}, above limit {{threshold}}) and blocked this request.',
+          params
+        )
+      }
+      return t(
+        'AI flagged {{dim}} as high risk (score {{score}}, above limit {{threshold}}); allowed during trial run.',
+        params
+      )
+    }
+
+    if (event.decision === 'blocked') {
+      return t('Blocked by security rule or source policy.')
+    }
+    if (event.decision === 'rate_limited') {
+      return t('Rate-limited by source frequency policy.')
+    }
+    return t('AI reviewed and found no score above the alert limit; allowed.')
+  }
+
+  if (event.decision === 'blocked') {
+    return t('Blocked by security rule or source policy.')
+  }
+  if (event.decision === 'rate_limited') {
+    return t('Rate-limited by source frequency policy.')
+  }
+  const minChars = config?.second_stage_min_excerpt_chars ?? 50
+  if (
+    minChars > 0 &&
+    event.shape.total_text_chars > 0 &&
+    event.shape.total_text_chars < minChars
+  ) {
+    return t(
+      'Suspicious shape, text shorter than {{n}} chars so AI review was skipped; allowed.',
+      { n: minChars }
+    )
+  }
+  return t('Suspicious shape logged for observation; allowed normally.')
 }

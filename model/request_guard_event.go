@@ -170,6 +170,9 @@ func ListRequestGuardEvents(q RequestGuardEventQuery, startIdx, pageSize int) ([
 		tx = tx.Where("created_at <= ?", q.EndTime)
 	}
 	switch strings.ToLower(strings.TrimSpace(q.Decision)) {
+	case "flagged":
+		tx = tx.Where("(decision IN ? OR (has_second_stage = ? AND second_stage_decision = ?))",
+			[]string{"blocked", "rate_limited"}, true, "shadow_flag")
 	case "blocked", "rate_limited", "gray_tagged":
 		tx = tx.Where("decision = ?", strings.ToLower(strings.TrimSpace(q.Decision)))
 	case "shadow_flag":

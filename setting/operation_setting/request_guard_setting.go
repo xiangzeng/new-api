@@ -1,6 +1,8 @@
 package operation_setting
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"fmt"
 	"net/url"
 	"os"
@@ -9,6 +11,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"unicode/utf8"
 
 	"github.com/QuantumNous/new-api/common"
 )
@@ -42,7 +45,20 @@ const (
 
 	DefaultJevEndpoint = "https://api.typesafe.ai/v1/systemone"
 	DefaultJevModel    = "jev-latest"
+
+	RequestGuardMaxCustomRules           = 20
+	RequestGuardMaxCustomRuleRunes       = 240
+	DefaultSecondStageEvidenceTTLSeconds = 86400
 )
+
+// RequestGuardJevCustomRule 管理员维护的 Jev 判别知识库条目（热同步并联动缓存版本）。
+type RequestGuardJevCustomRule struct {
+	ID        string `json:"id"`
+	Dimension string `json:"dimension"` // jailbreak_bypass | explicit_nsfw | upstream_high_risk_abuse | bulk_distillation_task
+	Polarity  string `json:"polarity"`  // true | false
+	Text      string `json:"text"`
+	Enabled   bool   `json:"enabled"`
+}
 
 // RequestGuardJevProvider 单个 Jev 二审上游节点配置（支持官方多 Key 回退与第三方 Jev 号池混合接入）。
 type RequestGuardJevProvider struct {
@@ -152,9 +168,12 @@ type RequestGuardConfig struct {
 	SecondStageRiskLevelBlockConfidence  float64  `json:"second_stage_risk_level_block_confidence"`  // choice=block 最小置信度
 	SecondStageCircuitFailThreshold      int      `json:"second_stage_circuit_fail_threshold"`       // 连续失败多少次熔断
 	SecondStageCircuitOpenSeconds        int      `json:"second_stage_circuit_open_seconds"`         // 熔断冷却时长（秒）
-	SecondStageFailClosedGroups          []string `json:"second_stage_fail_closed_groups"`           // enforce 下 Jev 异常时 fail-closed 分组
-	SecondStageFailClosedTokenIDs        []int    `json:"second_stage_fail_closed_token_ids"`        // enforce 下 Jev 异常时 fail-closed 令牌
-	SecondStageFailClosedUserIDs         []int    `json:"second_stage_fail_closed_user_ids"`         // enforce 下 Jev 异常时 fail-closed 用户
+	SecondStageFailClosedGroups          []string                    `json:"second_stage_fail_closed_groups"`           // enforce 下 Jev 异常时 fail-closed 分组
+	SecondStageFailClosedTokenIDs        []int                       `json:"second_stage_fail_closed_token_ids"`        // enforce 下 Jev 异常时 fail-closed 令牌
+	SecondStageFailClosedUserIDs         []int                       `json:"second_stage_fail_closed_user_ids"`         // enforce 下 Jev 异常时 fail-closed 用户
+	SecondStageEvidenceSamplingEnabled   bool                        `json:"second_stage_evidence_sampling_enabled"`    // 短期抽样取证开关（仅 Redis 临时存储，不入永久库）
+	SecondStageEvidenceTTLSeconds        int                         `json:"second_stage_evidence_ttl_seconds"`         // 抽样片段保留 TTL（秒，300-86400）
+	SecondStageCustomRules               []RequestGuardJevCustomRule `json:"second_stage_custom_rules"`                 // Jev 判别知识库规则（上限 20 条，热同步并联动缓存版本）
 }
 
 // CompiledSourcePolicy 预编译后的来源策略，热路径只读无锁访问。
@@ -193,6 +212,8 @@ type CompiledRequestGuardConfig struct {
 	SecondStageFailClosedGroupSet map[string]bool
 	SecondStageFailClosedTokenSet map[int]bool
 	SecondStageFailClosedUserSet  map[int]bool
+	EnabledJevCustomRules         []RequestGuardJevCustomRule
+	JevCriteriaHash               string
 }
 
 var (
@@ -588,6 +609,9 @@ func DefaultRequestGuardConfig() RequestGuardConfig {
 		SecondStageFailClosedGroups:          []string{},
 		SecondStageFailClosedTokenIDs:        []int{},
 		SecondStageFailClosedUserIDs:         []int{},
+		SecondStageEvidenceSamplingEnabled:   false,
+		SecondStageEvidenceTTLSeconds:        DefaultSecondStageEvidenceTTLSeconds,
+		SecondStageCustomRules:               []RequestGuardJevCustomRule{},
 	}
 }
 
@@ -739,6 +763,73 @@ func CompileRequestGuardConfig(cfg RequestGuardConfig) (*CompiledRequestGuardCon
 	if cfg.SecondStageCircuitOpenSeconds < 5 || cfg.SecondStageCircuitOpenSeconds > 3600 {
 		return nil, fmt.Errorf("second_stage_circuit_open_seconds must be in [5, 3600]")
 	}
+	if cfg.SecondStageEvidenceTTLSeconds == 0 {
+		cfg.SecondStageEvidenceTTLSeconds = DefaultSecondStageEvidenceTTLSeconds
+	} else if cfg.SecondStageEvidenceTTLSeconds < 300 || cfg.SecondStageEvidenceTTLSeconds > 86400 {
+		return nil, fmt.Errorf("second_stage_evidence_ttl_seconds must be in [300, 86400]")
+	}
+	if len(cfg.SecondStageCustomRules) > RequestGuardMaxCustomRules {
+		return nil, fmt.Errorf("second_stage_custom_rules exceeds max %d entries", RequestGuardMaxCustomRules)
+	}
+	normalizedRules := make([]RequestGuardJevCustomRule, 0, len(cfg.SecondStageCustomRules))
+	enabledRules := make([]RequestGuardJevCustomRule, 0, len(cfg.SecondStageCustomRules))
+	seenRuleIDs := make(map[string]bool, len(cfg.SecondStageCustomRules))
+	for i, rule := range cfg.SecondStageCustomRules {
+		id := strings.TrimSpace(rule.ID)
+		if id == "" || seenRuleIDs[id] {
+			id = fmt.Sprintf("rule-%d-%s", i+1, common.GetUUID()[:8])
+		}
+		seenRuleIDs[id] = true
+
+		dim := strings.ToLower(strings.TrimSpace(rule.Dimension))
+		switch dim {
+		case "jailbreak_bypass", "explicit_nsfw", "upstream_high_risk_abuse", "bulk_distillation_task":
+		default:
+			return nil, fmt.Errorf("second_stage_custom_rules[%d]: invalid dimension %q", i, rule.Dimension)
+		}
+
+		polarity := strings.ToLower(strings.TrimSpace(rule.Polarity))
+		switch polarity {
+		case "true", "false":
+		default:
+			return nil, fmt.Errorf("second_stage_custom_rules[%d]: invalid polarity %q (must be true or false)", i, rule.Polarity)
+		}
+
+		text := strings.TrimSpace(rule.Text)
+		if text == "" {
+			return nil, fmt.Errorf("second_stage_custom_rules[%d]: text is required", i)
+		}
+		if utf8.RuneCountInString(text) > RequestGuardMaxCustomRuleRunes {
+			return nil, fmt.Errorf("second_stage_custom_rules[%d]: text exceeds max %d characters", i, RequestGuardMaxCustomRuleRunes)
+		}
+
+		nr := RequestGuardJevCustomRule{
+			ID:        id,
+			Dimension: dim,
+			Polarity:  polarity,
+			Text:      text,
+			Enabled:   rule.Enabled,
+		}
+		normalizedRules = append(normalizedRules, nr)
+		if nr.Enabled {
+			enabledRules = append(enabledRules, nr)
+		}
+	}
+	cfg.SecondStageCustomRules = normalizedRules
+
+	var criteriaHash string
+	if len(enabledRules) > 0 {
+		h := sha256.New()
+		for _, r := range enabledRules {
+			h.Write([]byte(r.Dimension))
+			h.Write([]byte("|"))
+			h.Write([]byte(r.Polarity))
+			h.Write([]byte("|"))
+			h.Write([]byte(r.Text))
+			h.Write([]byte("\n"))
+		}
+		criteriaHash = hex.EncodeToString(h.Sum(nil))[:8]
+	}
 
 	compiled := &CompiledRequestGuardConfig{
 		ExemptUsers:                   normalizeIDSet(cfg.ExemptUserIDs),
@@ -759,6 +850,8 @@ func CompileRequestGuardConfig(cfg RequestGuardConfig) (*CompiledRequestGuardCon
 		SecondStageFailClosedGroupSet: normalizeLowerSet(cfg.SecondStageFailClosedGroups),
 		SecondStageFailClosedTokenSet: normalizeIDSet(cfg.SecondStageFailClosedTokenIDs),
 		SecondStageFailClosedUserSet:  normalizeIDSet(cfg.SecondStageFailClosedUserIDs),
+		EnabledJevCustomRules:         enabledRules,
+		JevCriteriaHash:               criteriaHash,
 	}
 
 	if len(cfg.BlacklistRegexes) > 64 {

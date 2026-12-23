@@ -24,6 +24,8 @@ import {
 } from '@tanstack/react-query'
 import {
   Ban,
+  BookOpen,
+  ChevronDown,
   ChevronLeft,
   ChevronRight,
   Eye,
@@ -59,16 +61,16 @@ import {
 } from '@/components/ui/sheet'
 import { Skeleton } from '@/components/ui/skeleton'
 import {
+  getRequestGuardEventEvidence,
   getRequestGuardEvents,
   quickActionRequestGuard,
 } from '@/features/dashboard/api'
 import {
-  REQUEST_GUARD_DECISION_OPTIONS,
   REQUEST_GUARD_DIMENSIONS,
   REQUEST_GUARD_QUERY_KEY,
   REQUEST_GUARD_RISK_TAG_OPTIONS,
-  decisionBadgeVariant,
-  decisionLabelKey,
+  buildPlainVerdictReason,
+  formatPlainRequestShape,
   formatScore,
   getDimensionThreshold,
   riskTagLabelKey,
@@ -97,10 +99,22 @@ const MIN_SCORE_OPTIONS = [
   { value: '0.9', labelKey: '≥ 0.90' },
 ] as const
 
+const QUICK_DECISION_TABS: {
+  value: RequestGuardDecisionFilter
+  labelKey: string
+}[] = [
+  { value: 'flagged', labelKey: 'Focus (Blocked / AI High-Risk)' },
+  { value: 'blocked', labelKey: 'Blocked Only' },
+  { value: '', labelKey: 'All Suspicious Records' },
+]
+
 interface GuardEventsTableProps {
   range: RequestGuardTimeRange
   config?: RequestGuardConfig
   canEdit: boolean
+  currentNode?: string
+  samplingEnabled?: boolean
+  onJumpToKB?: () => void
 }
 
 function shortTime(ts: number): string {
@@ -121,7 +135,7 @@ function DimensionScoreBars({
   if (!ss) {
     return (
       <span className='text-muted-foreground text-xs'>
-        {t('No Jev review')}
+        {t('Not sent for AI review')}
       </span>
     )
   }
@@ -182,14 +196,18 @@ export function GuardEventsTable({
   range,
   config,
   canEdit,
+  currentNode = '',
+  samplingEnabled = false,
+  onJumpToKB,
 }: GuardEventsTableProps) {
   const { t } = useTranslation()
   const queryClient = useQueryClient()
 
-  const [decision, setDecision] = useState<RequestGuardDecisionFilter>('')
+  const [decision, setDecision] = useState<RequestGuardDecisionFilter>('flagged')
   const [riskTag, setRiskTag] = useState('')
   const [scoreDim, setScoreDim] = useState<RequestGuardDimensionKey | ''>('')
   const [minScoreStr, setMinScoreStr] = useState('')
+  const [showMoreFilters, setShowMoreFilters] = useState(false)
   const [userInput, setUserInput] = useState('')
   const [tokenIdInput, setTokenIdInput] = useState('')
   const [groupInput, setGroupInput] = useState('')
@@ -233,19 +251,33 @@ export function GuardEventsTable({
     refetchInterval: 60_000,
   })
 
+  const selectedRequestId = selectedEvent?.request_id ?? ''
+  const evidenceQuery = useQuery({
+    queryKey: [...REQUEST_GUARD_QUERY_KEY, 'evidence', selectedRequestId],
+    queryFn: () => getRequestGuardEventEvidence(selectedRequestId),
+    select: (res) => (res.success ? res.data : undefined),
+    enabled: Boolean(canEdit && selectedRequestId),
+    staleTime: 30_000,
+  })
+
   const quickActionMutation = useMutation({
     mutationFn: (payload: RequestGuardQuickActionPayload) =>
       quickActionRequestGuard(payload),
     onSuccess: (res, variables) => {
       if (!res.success) return
       if (res.data?.already_exists) {
-        toast.info(t('Target is already in the list'))
+        toast.info(t('Already in the list'))
+      } else if (variables.action === 'add_exempt') {
+        toast.success(
+          t('Added to Exempt list: #{{value}}', { value: variables.value })
+        )
+      } else if (variables.action === 'add_blacklist') {
+        toast.success(
+          t('Added to Blacklist: {{value}}', { value: variables.value })
+        )
       } else {
         toast.success(
-          t('Updated guard list ({{action}}: {{value}})', {
-            action: variables.action,
-            value: variables.value,
-          })
+          t('Added to Strict Watch: {{value}}', { value: variables.value })
         )
       }
       void queryClient.invalidateQueries({ queryKey: REQUEST_GUARD_QUERY_KEY })
@@ -262,63 +294,114 @@ export function GuardEventsTable({
     quickActionMutation.mutate(payload)
   }
 
+  const renderEventStatusBadge = (ev: RequestGuardEventItem) => {
+    if (ev.decision === 'blocked') {
+      return <Badge variant='destructive'>{t('Blocked')}</Badge>
+    }
+    if (ev.decision === 'rate_limited') {
+      return <Badge variant='destructive'>{t('Rate limited')}</Badge>
+    }
+    if (ev.second_stage?.decision === 'shadow_flag') {
+      return <Badge variant='warning'>{t('AI High-Risk (Unblocked)')}</Badge>
+    }
+    return <Badge variant='secondary'>{t('Suspicious (Allowed)')}</Badge>
+  }
+
+  const evidenceNodeMismatch = Boolean(
+    selectedEvent &&
+      selectedEvent.node_name &&
+      currentNode &&
+      selectedEvent.node_name !== currentNode
+  )
+
+  let decisionModeLabel = t('All suspicious')
+  if (decision === 'flagged') {
+    decisionModeLabel = t('Default: Focus view')
+  } else if (decision === 'blocked') {
+    decisionModeLabel = t('Blocked only')
+  }
+
+  let evidenceBadgeLabel = t('Root only')
+  if (canEdit) {
+    evidenceBadgeLabel = samplingEnabled
+      ? t('Root only · auto-expires')
+      : t('Sampling disabled')
+  }
+
+  let evidenceEmptyMessage = t(
+    'Short-term sampling is off by default. To check for false alarms, enable it temporarily under "Rules, Upstream Keys & AI Knowledge".'
+  )
+  if (evidenceNodeMismatch && selectedEvent) {
+    evidenceEmptyMessage = t(
+      'This request was handled by node "{{node}}". Samples are stored in that node’s local Redis — please check from that node’s admin console.',
+      { node: selectedEvent.node_name }
+    )
+  } else if (samplingEnabled) {
+    evidenceEmptyMessage = t(
+      'No sample found for this record (either expired or only low-risk requests were not captured).'
+    )
+  }
+
   return (
     <div className='overflow-hidden rounded-lg border'>
-      {/* Header & filter bar */}
-      <div className='space-y-2.5 border-b px-3 py-2.5 sm:px-4'>
+      {/* Header, purpose callout & filters */}
+      <div className='space-y-2.5 border-b px-3 py-3 sm:px-4'>
         <div className='flex flex-wrap items-center justify-between gap-2'>
           <div className='flex items-center gap-2'>
             <IconBadge tone='info' size='sm'>
               <SlidersHorizontal />
             </IconBadge>
             <span className='text-sm font-semibold'>
-              {t('Intercept & Shadow Review Workbench')}
+              {t('Manual Review of Flagged Records')}
             </span>
             <Badge variant='secondary' className='tabular-nums'>
               {total}
             </Badge>
           </div>
-          <span className='text-muted-foreground text-xs'>
-            {t('Request prompt content is never stored or displayed')}
-          </span>
+          <Badge variant='outline' className='text-[11px]'>
+            {decisionModeLabel}
+          </Badge>
         </div>
 
+        {/* Purpose hint for non-technical admins */}
+        <div className='bg-muted/40 text-muted-foreground rounded-md border border-dashed px-3 py-2 text-xs leading-relaxed'>
+          <strong className='text-foreground'>
+            {t('What is this list for?')}
+          </strong>{' '}
+          {t(
+            'Use it to spot-check requests that were blocked or flagged high-risk by AI (chat content is not stored permanently). If it is a false alarm, click "Exempt". If it is clearly abusive, click "Blacklist".'
+          )}
+        </div>
+
+        {/* Segmented quick view + simple filters */}
         <div className='flex flex-wrap items-center gap-2'>
-          <NativeSelect
-            size='sm'
-            aria-label={t('Decision')}
-            value={decision}
-            onChange={(e) => {
-              setDecision(e.target.value as RequestGuardDecisionFilter)
-              resetPage()
-            }}
-          >
-            {REQUEST_GUARD_DECISION_OPTIONS.map((opt) => (
-              <NativeSelectOption key={opt.value} value={opt.value}>
-                {t(opt.labelKey)}
-              </NativeSelectOption>
-            ))}
-          </NativeSelect>
+          <div className='bg-muted inline-flex flex-wrap items-center gap-0.5 rounded-md border p-0.5'>
+            {QUICK_DECISION_TABS.map((tab) => {
+              const active = decision === tab.value
+              return (
+                <button
+                  key={tab.value || 'all'}
+                  type='button'
+                  className={cn(
+                    'rounded px-2.5 py-1 text-xs transition-colors',
+                    active
+                      ? 'bg-background text-foreground font-semibold shadow-xs'
+                      : 'text-muted-foreground hover:text-foreground'
+                  )}
+                  onClick={() => {
+                    setDecision(tab.value)
+                    resetPage()
+                  }}
+                >
+                  {t(tab.labelKey)}
+                </button>
+              )
+            })}
+          </div>
 
           <NativeSelect
             size='sm'
-            aria-label={t('Risk tag')}
-            value={riskTag}
-            onChange={(e) => {
-              setRiskTag(e.target.value)
-              resetPage()
-            }}
-          >
-            {REQUEST_GUARD_RISK_TAG_OPTIONS.map((opt) => (
-              <NativeSelectOption key={opt.value} value={opt.value}>
-                {t(opt.labelKey)}
-              </NativeSelectOption>
-            ))}
-          </NativeSelect>
-
-          <NativeSelect
-            size='sm'
-            aria-label={t('Score dimension')}
+            aria-label={t('Risk type')}
             value={scoreDim}
             onChange={(e) => {
               setScoreDim(e.target.value as RequestGuardDimensionKey | '')
@@ -326,34 +409,18 @@ export function GuardEventsTable({
             }}
           >
             <NativeSelectOption value=''>
-              {t('All dimensions')}
+              {t('All risk types')}
             </NativeSelectOption>
             {REQUEST_GUARD_DIMENSIONS.map((d) => (
               <NativeSelectOption key={d.key} value={d.key}>
-                {t(d.labelKey)}
-              </NativeSelectOption>
-            ))}
-          </NativeSelect>
-
-          <NativeSelect
-            size='sm'
-            aria-label={t('Min score')}
-            value={minScoreStr}
-            onChange={(e) => {
-              setMinScoreStr(e.target.value)
-              resetPage()
-            }}
-          >
-            {MIN_SCORE_OPTIONS.map((opt) => (
-              <NativeSelectOption key={opt.value} value={opt.value}>
-                {t(opt.labelKey)}
+                {t(d.shortLabelKey)}
               </NativeSelectOption>
             ))}
           </NativeSelect>
 
           <Input
             className='h-7 w-36 text-xs'
-            placeholder={t('Username or User ID')}
+            placeholder={t('Username / User ID')}
             value={userInput}
             onChange={(e) => {
               setUserInput(e.target.value)
@@ -361,7 +428,7 @@ export function GuardEventsTable({
             }}
           />
           <Input
-            className='h-7 w-28 text-xs'
+            className='h-7 w-24 text-xs'
             placeholder={t('Token ID')}
             value={tokenIdInput}
             onChange={(e) => {
@@ -370,7 +437,7 @@ export function GuardEventsTable({
             }}
           />
           <Input
-            className='h-7 w-28 text-xs'
+            className='h-7 w-24 text-xs'
             placeholder={t('Group')}
             value={groupInput}
             onChange={(e) => {
@@ -378,7 +445,58 @@ export function GuardEventsTable({
               resetPage()
             }}
           />
+          <Button
+            type='button'
+            variant='ghost'
+            size='sm'
+            className='h-7 gap-1 px-2 text-xs'
+            onClick={() => setShowMoreFilters((v) => !v)}
+          >
+            {t('More filters')}
+            <ChevronDown
+              className={cn(
+                'size-3.5 transition-transform',
+                showMoreFilters && 'rotate-180'
+              )}
+            />
+          </Button>
         </div>
+
+        {showMoreFilters && (
+          <div className='flex flex-wrap items-center gap-2 border-t pt-2'>
+            <NativeSelect
+              size='sm'
+              aria-label={t('Risk tag')}
+              value={riskTag}
+              onChange={(e) => {
+                setRiskTag(e.target.value)
+                resetPage()
+              }}
+            >
+              {REQUEST_GUARD_RISK_TAG_OPTIONS.map((opt) => (
+                <NativeSelectOption key={opt.value} value={opt.value}>
+                  {t(opt.labelKey)}
+                </NativeSelectOption>
+              ))}
+            </NativeSelect>
+
+            <NativeSelect
+              size='sm'
+              aria-label={t('Min score')}
+              value={minScoreStr}
+              onChange={(e) => {
+                setMinScoreStr(e.target.value)
+                resetPage()
+              }}
+            >
+              {MIN_SCORE_OPTIONS.map((opt) => (
+                <NativeSelectOption key={opt.value} value={opt.value}>
+                  {t(opt.labelKey)}
+                </NativeSelectOption>
+              ))}
+            </NativeSelect>
+          </div>
+        )}
       </div>
 
       {/* Events list */}
@@ -386,14 +504,14 @@ export function GuardEventsTable({
         <div className='divide-y'>
           {['s1', 's2', 's3', 's4', 's5'].map((key) => (
             <div key={key} className='px-4 py-3'>
-              <Skeleton className='h-12 w-full' />
+              <Skeleton className='h-14 w-full' />
             </div>
           ))}
         </div>
       )}
       {!eventsQuery.isLoading && items.length === 0 && (
         <div className='text-muted-foreground px-4 py-12 text-center text-sm'>
-          {t('No matching request guard events in the selected window')}
+          {t('No matching records in the selected window')}
         </div>
       )}
       {!eventsQuery.isLoading && items.length > 0 && (
@@ -401,94 +519,98 @@ export function GuardEventsTable({
           {items.map((ev) => (
             <div
               key={ev.id}
-              className='hover:bg-muted/30 flex flex-col gap-2.5 px-3 py-2.5 transition-colors sm:px-4 lg:flex-row lg:items-center'
+              className='hover:bg-muted/30 flex flex-col gap-2.5 px-3 py-3 transition-colors sm:px-4 lg:flex-row lg:items-center'
             >
-              {/* Time + Decision + User/Token/Group */}
+              {/* Plain-language summary */}
               <div className='min-w-0 flex-1 space-y-1'>
                 <div className='flex flex-wrap items-center gap-1.5 text-xs'>
-                  <Badge variant={decisionBadgeVariant(ev.decision)}>
-                    {t(decisionLabelKey(ev.decision))}
-                  </Badge>
-                  {ev.second_stage?.decision === 'shadow_flag' && (
-                    <Badge variant='warning'>{t('Shadow flag')}</Badge>
-                  )}
-                  {ev.is_empty_502_cooldown && (
-                    <Badge variant='destructive'>{t('502 Cooldown')}</Badge>
-                  )}
-                  {ev.is_empty_502_fingerprint && (
-                    <Badge variant='destructive'>{t('502 Repeat')}</Badge>
-                  )}
+                  {renderEventStatusBadge(ev)}
                   <span className='text-muted-foreground font-mono tabular-nums'>
                     {shortTime(ev.created_at)}
                   </span>
-                  <span className='font-medium'>
+                  <span className='font-semibold'>
                     {ev.username || `#${ev.user_id}`}
-                    <span className='text-muted-foreground ml-1 font-normal'>
-                      (U:{ev.user_id}
-                      {ev.token_id > 0 ? ` · T:${ev.token_id}` : ''})
-                    </span>
                   </span>
-                  {ev.group && (
-                    <Badge variant='outline' className='text-[11px]'>
-                      {ev.group}
-                    </Badge>
-                  )}
-                  {ev.model && (
-                    <span className='text-muted-foreground truncate font-mono'>
-                      {ev.model}
-                    </span>
-                  )}
+                  <span className='text-muted-foreground text-[11px]'>
+                    {ev.token_id > 0
+                      ? t('Token #{{id}}', { id: ev.token_id })
+                      : ''}
+                    {ev.group ? ` · ${ev.group}` : ''}
+                    {ev.model ? ` · ${ev.model}` : ''}
+                  </span>
                 </div>
 
-                {/* Request shape & matched rules */}
-                <div className='flex flex-wrap items-center gap-1.5 text-[11px]'>
-                  <span className='bg-muted/60 text-muted-foreground rounded px-1.5 py-0.5 font-mono'>
-                    {ev.shape.body_skipped
-                      ? t('Body skipped')
-                      : `${ev.shape.stream ? 'stream' : 'non-stream'} · ${ev.shape.message_count}msg · ${ev.shape.tools_count}tools · ~${ev.shape.est_input_tokens}tok`}
+                <div className='text-xs'>
+                  <span className='font-medium'>{t('Reason:')} </span>
+                  <span className='text-muted-foreground'>
+                    {buildPlainVerdictReason(ev, config, t)}
                   </span>
-                  {ev.risk_tags.slice(0, 3).map((tag) => (
-                    <Badge
-                      key={tag}
-                      variant='outline'
-                      className='h-4 px-1.5 text-[10px]'
-                    >
-                      {t(riskTagLabelKey(tag))}
-                    </Badge>
-                  ))}
-                  {ev.risk_tags.length > 3 && (
-                    <span className='text-muted-foreground'>
-                      +{ev.risk_tags.length - 3}
-                    </span>
-                  )}
-                  {ev.matched_rules.slice(0, 2).map((rule) => (
-                    <code
-                      key={rule}
-                      className='bg-destructive/10 text-destructive rounded px-1 py-0.5 font-mono text-[10px]'
-                    >
-                      {rule}
-                    </code>
-                  ))}
+                </div>
+
+                <div className='text-muted-foreground text-[11px]'>
+                  <span>{t('Request shape:')} </span>
+                  {formatPlainRequestShape(ev.shape, t)}
                 </div>
               </div>
 
-              {/* Compact 4-dim Jev score progress bars */}
-              <div className='w-full shrink-0 lg:w-64'>
+              {/* Compact 4-dim score bars */}
+              <div className='w-full shrink-0 lg:w-56'>
                 <DimensionScoreBars event={ev} config={config} compact />
               </div>
 
-              {/* Actions */}
-              <div className='flex shrink-0 items-center gap-1.5'>
+              {/* Plain-language actions */}
+              <div className='flex shrink-0 flex-wrap items-center gap-1.5'>
                 <Button
                   type='button'
                   variant='outline'
                   size='sm'
-                  className='h-7 px-2 text-xs'
+                  className='h-7 px-2.5 text-xs'
                   onClick={() => setSelectedEvent(ev)}
                 >
                   <Eye className='size-3.5' />
-                  {t('Details')}
+                  {canEdit && samplingEnabled
+                    ? t('Details / Sample')
+                    : t('Details')}
                 </Button>
+
+                {canEdit && ev.user_id > 0 && (
+                  <>
+                    <Button
+                      type='button'
+                      variant='outline'
+                      size='sm'
+                      className='h-7 px-2.5 text-xs'
+                      disabled={quickActionMutation.isPending}
+                      onClick={() =>
+                        triggerQuickAction({
+                          action: 'add_exempt',
+                          target_type: 'user',
+                          value: String(ev.user_id),
+                          remove_conflict: true,
+                        })
+                      }
+                    >
+                      {t('Exempt')}
+                    </Button>
+                    <Button
+                      type='button'
+                      variant='destructive'
+                      size='sm'
+                      className='h-7 px-2.5 text-xs'
+                      disabled={quickActionMutation.isPending}
+                      onClick={() =>
+                        triggerQuickAction({
+                          action: 'add_blacklist',
+                          target_type: 'user',
+                          value: String(ev.user_id),
+                          remove_conflict: true,
+                        })
+                      }
+                    >
+                      {t('Blacklist')}
+                    </Button>
+                  </>
+                )}
 
                 {canEdit && (
                   <DropdownMenu>
@@ -500,7 +622,7 @@ export function GuardEventsTable({
                           size='icon'
                           className='size-7'
                           disabled={quickActionMutation.isPending}
-                          aria-label={t('Quick actions')}
+                          aria-label={t('More actions')}
                         />
                       }
                     >
@@ -508,24 +630,7 @@ export function GuardEventsTable({
                     </DropdownMenuTrigger>
                     <DropdownMenuContent align='end' className='w-56'>
                       <DropdownMenuGroup>
-                        <DropdownMenuLabel>
-                          {t('Add to Exempt')}
-                        </DropdownMenuLabel>
-                        {ev.user_id > 0 && (
-                          <DropdownMenuItem
-                            onClick={() =>
-                              triggerQuickAction({
-                                action: 'add_exempt',
-                                target_type: 'user',
-                                value: String(ev.user_id),
-                                remove_conflict: true,
-                              })
-                            }
-                          >
-                            <ShieldCheck className='size-3.5 text-emerald-500' />
-                            {t('Exempt User #{{id}}', { id: ev.user_id })}
-                          </DropdownMenuItem>
-                        )}
+                        <DropdownMenuLabel>{t('Exempt')}</DropdownMenuLabel>
                         {ev.token_id > 0 && (
                           <DropdownMenuItem
                             onClick={() =>
@@ -546,24 +651,7 @@ export function GuardEventsTable({
                       <DropdownMenuSeparator />
 
                       <DropdownMenuGroup>
-                        <DropdownMenuLabel>
-                          {t('Add to Blacklist')}
-                        </DropdownMenuLabel>
-                        {ev.user_id > 0 && (
-                          <DropdownMenuItem
-                            onClick={() =>
-                              triggerQuickAction({
-                                action: 'add_blacklist',
-                                target_type: 'user',
-                                value: String(ev.user_id),
-                                remove_conflict: true,
-                              })
-                            }
-                          >
-                            <Ban className='text-destructive size-3.5' />
-                            {t('Blacklist User #{{id}}', { id: ev.user_id })}
-                          </DropdownMenuItem>
-                        )}
+                        <DropdownMenuLabel>{t('Blacklist')}</DropdownMenuLabel>
                         {ev.token_id > 0 && (
                           <DropdownMenuItem
                             onClick={() =>
@@ -601,7 +689,7 @@ export function GuardEventsTable({
 
                       <DropdownMenuGroup>
                         <DropdownMenuLabel>
-                          {t('Add to Fail-Closed Watchlist')}
+                          {t('Strict Watch')}
                         </DropdownMenuLabel>
                         {ev.user_id > 0 && (
                           <DropdownMenuItem
@@ -613,8 +701,8 @@ export function GuardEventsTable({
                               })
                             }
                           >
-                            <ShieldOff className='text-warning size-3.5' />
-                            {t('Fail-Closed User #{{id}}', { id: ev.user_id })}
+                            <ShieldOff className='size-3.5 text-amber-500' />
+                            {t('Strict Watch User #{{id}}', { id: ev.user_id })}
                           </DropdownMenuItem>
                         )}
                         {ev.token_id > 0 && (
@@ -627,8 +715,8 @@ export function GuardEventsTable({
                               })
                             }
                           >
-                            <ShieldOff className='text-warning size-3.5' />
-                            {t('Fail-Closed Token #{{id}}', {
+                            <ShieldOff className='size-3.5 text-amber-500' />
+                            {t('Strict Watch Token #{{id}}', {
                               id: ev.token_id,
                             })}
                           </DropdownMenuItem>
@@ -643,8 +731,8 @@ export function GuardEventsTable({
                               })
                             }
                           >
-                            <ShieldOff className='text-warning size-3.5' />
-                            {t('Fail-Closed Group {{group}}', {
+                            <ShieldOff className='size-3.5 text-amber-500' />
+                            {t('Strict Watch Group {{group}}', {
                               group: ev.group,
                             })}
                           </DropdownMenuItem>
@@ -694,7 +782,7 @@ export function GuardEventsTable({
         </div>
       )}
 
-      {/* Event Detail Sheet (structured metadata only, no request prompt content) */}
+      {/* Review & Evidence Detail Drawer */}
       <Sheet
         open={selectedEvent != null}
         onOpenChange={(open) => !open && setSelectedEvent(null)}
@@ -704,173 +792,99 @@ export function GuardEventsTable({
             <>
               <SheetHeader className='border-b pr-12'>
                 <SheetTitle className='flex flex-wrap items-center gap-2 text-base'>
-                  <Badge variant={decisionBadgeVariant(selectedEvent.decision)}>
-                    {t(decisionLabelKey(selectedEvent.decision))}
-                  </Badge>
-                  {selectedEvent.second_stage?.decision === 'shadow_flag' && (
-                    <Badge variant='warning'>{t('Shadow flag')}</Badge>
-                  )}
-                  <span className='font-mono text-xs font-normal'>
-                    {selectedEvent.request_id}
+                  {renderEventStatusBadge(selectedEvent)}
+                  <span>
+                    {selectedEvent.username || `#${selectedEvent.user_id}`}
                   </span>
                 </SheetTitle>
                 <SheetDescription>
-                  {formatTimestampToDate(selectedEvent.created_at)} ·{' '}
-                  {selectedEvent.username || `#${selectedEvent.user_id}`} (U:
-                  {selectedEvent.user_id} / T:{selectedEvent.token_id})
+                  {formatTimestampToDate(selectedEvent.created_at)}
+                  {selectedEvent.token_id > 0
+                    ? ` · ${t('Token #{{id}}', { id: selectedEvent.token_id })}`
+                    : ''}
+                  {selectedEvent.group ? ` · ${selectedEvent.group}` : ''}
+                  {selectedEvent.model ? ` · ${selectedEvent.model}` : ''}
                 </SheetDescription>
               </SheetHeader>
 
-              <div className='space-y-4 p-4 text-xs'>
-                {/* Basic metadata */}
-                <div className='grid grid-cols-2 gap-2 rounded-md border p-3'>
-                  <div>
-                    <span className='text-muted-foreground'>{t('Model')}</span>
-                    <div className='mt-0.5 font-mono'>
-                      {selectedEvent.model || '-'}
-                    </div>
+              <div className='space-y-3.5 p-4 text-xs'>
+                {/* Plain-language verdict */}
+                <div className='bg-muted/30 space-y-1.5 rounded-md border p-3'>
+                  <div className='font-semibold'>{t('Plain Summary')}</div>
+                  <div className='text-[13px]'>
+                    {buildPlainVerdictReason(selectedEvent, config, t)}
                   </div>
-                  <div>
-                    <span className='text-muted-foreground'>
-                      {t('Group / Protocol')}
-                    </span>
-                    <div className='mt-0.5'>
-                      {selectedEvent.group || '-'} ·{' '}
-                      {selectedEvent.protocol || '-'}
-                    </div>
-                  </div>
-                  <div>
-                    <span className='text-muted-foreground'>
-                      {t('Content Hash (prefix)')}
-                    </span>
-                    <div className='mt-0.5 font-mono'>
-                      {selectedEvent.content_hash || '-'}
-                    </div>
-                  </div>
-                  <div>
-                    <span className='text-muted-foreground'>
-                      {t('Client / Node')}
-                    </span>
-                    <div className='mt-0.5'>
-                      {selectedEvent.client_tag || '-'} ·{' '}
-                      {selectedEvent.node_name || '-'}
-                    </div>
+                  <div className='text-muted-foreground'>
+                    {t('Request shape:')}{' '}
+                    {formatPlainRequestShape(selectedEvent.shape, t)}
                   </div>
                 </div>
 
-                {/* Request shape */}
-                <div className='space-y-2 rounded-md border p-3'>
-                  <div className='font-semibold'>{t('Request Shape')}</div>
-                  <div className='grid grid-cols-3 gap-2 tabular-nums'>
-                    <div>
-                      <span className='text-muted-foreground'>Stream</span>
-                      <div>{selectedEvent.shape.stream ? 'Yes' : 'No'}</div>
-                    </div>
-                    <div>
-                      <span className='text-muted-foreground'>
-                        {t('Messages')}
-                      </span>
-                      <div>
-                        {selectedEvent.shape.message_count} (U:
-                        {selectedEvent.shape.user_message_count} / A:
-                        {selectedEvent.shape.assistant_message_count})
-                      </div>
-                    </div>
-                    <div>
-                      <span className='text-muted-foreground'>
-                        {t('System / Tools')}
-                      </span>
-                      <div>
-                        {selectedEvent.shape.system_count} /{' '}
-                        {selectedEvent.shape.tools_count}
-                      </div>
-                    </div>
-                    <div>
-                      <span className='text-muted-foreground'>
-                        {t('Text chars')}
-                      </span>
-                      <div>{selectedEvent.shape.total_text_chars}</div>
-                    </div>
-                    <div>
-                      <span className='text-muted-foreground'>
-                        {t('Est. input tokens')}
-                      </span>
-                      <div>{selectedEvent.shape.est_input_tokens}</div>
-                    </div>
-                    <div>
-                      <span className='text-muted-foreground'>
-                        {t('Recent 502 (U/T)')}
-                      </span>
-                      <div>
-                        {selectedEvent.recent_empty_502_user} /{' '}
-                        {selectedEvent.recent_empty_502_token}
-                      </div>
-                    </div>
-                  </div>
-                </div>
-
-                {/* Risk tags & matched rules */}
-                <div className='space-y-2 rounded-md border p-3'>
-                  <div className='font-semibold'>
-                    {t('Risk Tags & Matched Rules')}
-                  </div>
-                  <div className='flex flex-wrap gap-1.5'>
-                    {selectedEvent.risk_tags.length === 0 ? (
-                      <span className='text-muted-foreground'>-</span>
-                    ) : (
-                      selectedEvent.risk_tags.map((tag) => (
-                        <Badge key={tag} variant='outline'>
-                          {t(riskTagLabelKey(tag))}
-                        </Badge>
-                      ))
-                    )}
-                  </div>
-                  {selectedEvent.matched_rules.length > 0 && (
-                    <div className='flex flex-wrap gap-1.5 pt-1'>
-                      {selectedEvent.matched_rules.map((rule) => (
-                        <code
-                          key={rule}
-                          className='bg-destructive/10 text-destructive rounded px-1.5 py-0.5 font-mono'
-                        >
-                          {rule}
-                        </code>
-                      ))}
-                    </div>
-                  )}
-                </div>
-
-                {/* Jev 4-dimension scores */}
+                {/* Short-term evidence sample (Root only, local Redis TTL) */}
                 <div className='space-y-2 rounded-md border p-3'>
                   <div className='flex flex-wrap items-center justify-between gap-2'>
                     <span className='font-semibold'>
-                      {t('Jev 4-Dimension Scores')}
+                      {t('Short-Term Sample Excerpt')}
                     </span>
-                    {selectedEvent.second_stage && (
-                      <div className='flex items-center gap-1.5'>
-                        <Badge variant='outline'>
-                          {selectedEvent.second_stage.risk_level || '-'}
-                        </Badge>
-                        <Badge variant='secondary' className='tabular-nums'>
-                          {selectedEvent.second_stage.cached
-                            ? t('Cached')
-                            : t('Live')}{' '}
-                          · {selectedEvent.second_stage.latency_ms}ms
-                        </Badge>
-                      </div>
-                    )}
+                    <Badge variant='outline' className='text-[10px]'>
+                      {evidenceBadgeLabel}
+                    </Badge>
                   </div>
-                  <DimensionScoreBars event={selectedEvent} config={config} />
-                  {selectedEvent.second_stage?.reason && (
-                    <p className='text-muted-foreground pt-1 font-mono'>
-                      {t('Reason')}: {selectedEvent.second_stage.reason}
+
+                  {!canEdit && (
+                    <p className='text-muted-foreground'>
+                      {t(
+                        'Request excerpts are not visible to regular admins. Ask a root admin to inspect if needed.'
+                      )}
                     </p>
                   )}
+
+                  {canEdit && evidenceQuery.isLoading && (
+                    <Skeleton className='h-20 w-full' />
+                  )}
+
+                  {canEdit &&
+                    !evidenceQuery.isLoading &&
+                    evidenceQuery.data?.available &&
+                    evidenceQuery.data.sample && (
+                      <div className='space-y-2'>
+                        <pre className='bg-muted/40 max-h-60 overflow-auto rounded border border-dashed p-2.5 font-mono text-[11px] whitespace-pre-wrap break-words'>
+                          {[
+                            evidenceQuery.data.sample.system_excerpt
+                              ? `System:\n${evidenceQuery.data.sample.system_excerpt}`
+                              : '',
+                            evidenceQuery.data.sample.user_excerpt
+                              ? `User:\n${evidenceQuery.data.sample.user_excerpt}`
+                              : '',
+                          ]
+                            .filter(Boolean)
+                            .join('\n\n')}
+                        </pre>
+                        <div className='text-muted-foreground text-[11px]'>
+                          {t('Auto-deletes at {{time}} (local Redis only)', {
+                            time: formatTimestampToDate(
+                              evidenceQuery.data.sample.expires_at
+                            ),
+                          })}
+                        </div>
+                      </div>
+                    )}
+
+                  {canEdit &&
+                    !evidenceQuery.isLoading &&
+                    !evidenceQuery.data?.available && (
+                      <p className='text-muted-foreground leading-relaxed'>
+                        {evidenceEmptyMessage}
+                      </p>
+                    )}
                 </div>
 
-                {/* Quick actions in Sheet */}
+                {/* Quick actions & KB tuning */}
                 {canEdit && (
                   <div className='space-y-2 rounded-md border p-3'>
-                    <div className='font-semibold'>{t('Quick Actions')}</div>
+                    <div className='font-semibold'>
+                      {t('Quick Actions & AI Tuning')}
+                    </div>
                     <div className='flex flex-wrap gap-1.5'>
                       {selectedEvent.user_id > 0 && (
                         <>
@@ -889,9 +903,7 @@ export function GuardEventsTable({
                               })
                             }
                           >
-                            {t('Exempt User #{{id}}', {
-                              id: selectedEvent.user_id,
-                            })}
+                            {t('False alarm → Exempt')}
                           </Button>
                           <Button
                             type='button'
@@ -908,9 +920,7 @@ export function GuardEventsTable({
                               })
                             }
                           >
-                            {t('Blacklist User #{{id}}', {
-                              id: selectedEvent.user_id,
-                            })}
+                            {t('Confirmed abuse → Blacklist')}
                           </Button>
                           <Button
                             type='button'
@@ -926,95 +936,142 @@ export function GuardEventsTable({
                               })
                             }
                           >
-                            {t('Fail-Closed User #{{id}}', {
+                            {t('Strict Watch User #{{id}}', {
                               id: selectedEvent.user_id,
                             })}
                           </Button>
                         </>
                       )}
-                      {selectedEvent.token_id > 0 && (
-                        <>
-                          <Button
-                            type='button'
-                            size='sm'
-                            variant='outline'
-                            className='h-7 text-xs'
-                            disabled={quickActionMutation.isPending}
-                            onClick={() =>
-                              triggerQuickAction({
-                                action: 'add_exempt',
-                                target_type: 'token',
-                                value: String(selectedEvent.token_id),
-                                remove_conflict: true,
-                              })
-                            }
-                          >
-                            {t('Exempt Token #{{id}}', {
-                              id: selectedEvent.token_id,
-                            })}
-                          </Button>
-                          <Button
-                            type='button'
-                            size='sm'
-                            variant='destructive'
-                            className='h-7 text-xs'
-                            disabled={quickActionMutation.isPending}
-                            onClick={() =>
-                              triggerQuickAction({
-                                action: 'add_blacklist',
-                                target_type: 'token',
-                                value: String(selectedEvent.token_id),
-                                remove_conflict: true,
-                              })
-                            }
-                          >
-                            {t('Blacklist Token #{{id}}', {
-                              id: selectedEvent.token_id,
-                            })}
-                          </Button>
-                        </>
-                      )}
-                      {selectedEvent.content_hash && (
+                      {onJumpToKB && (
                         <Button
                           type='button'
                           size='sm'
-                          variant='destructive'
-                          className='h-7 text-xs'
-                          disabled={quickActionMutation.isPending}
-                          onClick={() =>
-                            triggerQuickAction({
-                              action: 'add_blacklist',
-                              target_type: 'content_hash',
-                              value: selectedEvent.content_hash ?? '',
-                            })
-                          }
+                          variant='outline'
+                          className='h-7 gap-1 text-xs'
+                          onClick={() => {
+                            setSelectedEvent(null)
+                            onJumpToKB()
+                          }}
                         >
-                          {t('Blacklist Hash')}
-                        </Button>
-                      )}
-                      {selectedEvent.group && (
-                        <Button
-                          type='button'
-                          size='sm'
-                          variant='secondary'
-                          className='h-7 text-xs'
-                          disabled={quickActionMutation.isPending}
-                          onClick={() =>
-                            triggerQuickAction({
-                              action: 'add_fail_closed',
-                              target_type: 'group',
-                              value: selectedEvent.group,
-                            })
-                          }
-                        >
-                          {t('Fail-Closed Group {{group}}', {
-                            group: selectedEvent.group,
-                          })}
+                          <BookOpen className='size-3.5' />
+                          {t('Add Rule to AI Knowledge')}
                         </Button>
                       )}
                     </div>
                   </div>
                 )}
+
+                {/* Detailed 4-dimension scores */}
+                <div className='space-y-2 rounded-md border p-3'>
+                  <div className='flex flex-wrap items-center justify-between gap-2'>
+                    <span className='font-semibold'>
+                      {t('AI 4-Dimension Scores')}
+                    </span>
+                    {selectedEvent.second_stage && (
+                      <div className='flex items-center gap-1.5'>
+                        <Badge variant='outline'>
+                          {selectedEvent.second_stage.risk_level || '-'}
+                        </Badge>
+                        <Badge variant='secondary' className='tabular-nums'>
+                          {selectedEvent.second_stage.cached
+                            ? t('Cached')
+                            : t('Live')}{' '}
+                          · {selectedEvent.second_stage.latency_ms}ms
+                        </Badge>
+                      </div>
+                    )}
+                  </div>
+                  <DimensionScoreBars event={selectedEvent} config={config} />
+                  {selectedEvent.second_stage?.reason && (
+                    <p className='text-muted-foreground pt-1 font-mono text-[11px]'>
+                      {selectedEvent.second_stage.reason}
+                    </p>
+                  )}
+                </div>
+
+                {/* Technical metadata (kept in drawer for deep debugging) */}
+                <div className='space-y-2.5 rounded-md border p-3'>
+                  <div className='font-semibold'>
+                    {t('Technical Metadata')}
+                  </div>
+                  <div className='grid grid-cols-2 gap-2'>
+                    <div>
+                      <span className='text-muted-foreground'>
+                        {t('Request ID')}
+                      </span>
+                      <div className='mt-0.5 truncate font-mono text-[11px]'>
+                        {selectedEvent.request_id}
+                      </div>
+                    </div>
+                    <div>
+                      <span className='text-muted-foreground'>
+                        {t('Content Hash')}
+                      </span>
+                      <div className='mt-0.5 font-mono text-[11px]'>
+                        {selectedEvent.content_hash || '-'}
+                      </div>
+                    </div>
+                    <div>
+                      <span className='text-muted-foreground'>
+                        {t('Protocol / Node')}
+                      </span>
+                      <div className='mt-0.5 text-[11px]'>
+                        {selectedEvent.protocol || '-'} ·{' '}
+                        {selectedEvent.node_name || '-'}
+                      </div>
+                    </div>
+                    <div>
+                      <span className='text-muted-foreground'>
+                        {t('Client / Decision')}
+                      </span>
+                      <div className='mt-0.5 font-mono text-[11px]'>
+                        {selectedEvent.client_tag || '-'} ·{' '}
+                        {selectedEvent.decision}
+                      </div>
+                    </div>
+                    <div>
+                      <span className='text-muted-foreground'>
+                        {t('Messages / Tools')}
+                      </span>
+                      <div className='mt-0.5 tabular-nums text-[11px]'>
+                        {selectedEvent.shape.message_count} /{' '}
+                        {selectedEvent.shape.tools_count} (
+                        {selectedEvent.shape.stream ? 'stream' : 'non-stream'})
+                      </div>
+                    </div>
+                    <div>
+                      <span className='text-muted-foreground'>
+                        {t('Recent 502 (U/T)')}
+                      </span>
+                      <div className='mt-0.5 tabular-nums text-[11px]'>
+                        {selectedEvent.recent_empty_502_user} /{' '}
+                        {selectedEvent.recent_empty_502_token}
+                      </div>
+                    </div>
+                  </div>
+                  {(selectedEvent.risk_tags.length > 0 ||
+                    selectedEvent.matched_rules.length > 0) && (
+                    <div className='flex flex-wrap gap-1 pt-1'>
+                      {selectedEvent.risk_tags.map((tag) => (
+                        <Badge
+                          key={tag}
+                          variant='outline'
+                          className='text-[10px]'
+                        >
+                          {t(riskTagLabelKey(tag))}
+                        </Badge>
+                      ))}
+                      {selectedEvent.matched_rules.map((rule) => (
+                        <code
+                          key={rule}
+                          className='bg-destructive/10 text-destructive rounded px-1.5 py-0.5 font-mono text-[10px]'
+                        >
+                          {rule}
+                        </code>
+                      ))}
+                    </div>
+                  )}
+                </div>
               </div>
             </>
           )}

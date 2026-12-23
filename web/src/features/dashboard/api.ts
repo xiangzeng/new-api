@@ -29,6 +29,7 @@ import type {
   QuotaDataItem,
   RequestGuardConfigData,
   RequestGuardConfigUpdatePayload,
+  RequestGuardEventEvidenceData,
   RequestGuardEventPage,
   RequestGuardEventQuery,
   RequestGuardJevTestResponse,
@@ -219,6 +220,13 @@ export async function getRequestGuardEvents(query: RequestGuardEventQuery) {
       },
     }
   )
+  return res.data
+}
+
+export async function getRequestGuardEventEvidence(requestId: string) {
+  const res = await api.get<
+    UsageMonitorResponse<RequestGuardEventEvidenceData>
+  >(`/api/request_guard/events/${encodeURIComponent(requestId)}/evidence`)
   return res.data
 }
 

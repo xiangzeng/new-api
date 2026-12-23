@@ -490,6 +490,31 @@ export type RequestGuardDimensionKey =
   | 'upstream_high_risk_abuse'
   | 'bulk_distillation_task'
 
+export interface RequestGuardJevCustomRule {
+  id: string
+  dimension: RequestGuardDimensionKey
+  polarity: 'true' | 'false'
+  text: string
+  enabled: boolean
+}
+
+export interface RequestGuardEvidenceSample {
+  request_id: string
+  system_excerpt?: string
+  user_excerpt?: string
+  captured_at: number
+  expires_at: number
+  node_name?: string
+  decision?: string
+}
+
+export interface RequestGuardEventEvidenceData {
+  available: boolean
+  sampling_enabled: boolean
+  current_node: string
+  sample?: RequestGuardEvidenceSample | null
+}
+
 export interface RequestGuardSourcePolicy {
   name: string
   enabled: boolean
@@ -570,6 +595,9 @@ export interface RequestGuardConfig {
   second_stage_fail_closed_groups: string[]
   second_stage_fail_closed_token_ids: number[]
   second_stage_fail_closed_user_ids: number[]
+  second_stage_evidence_sampling_enabled?: boolean
+  second_stage_evidence_ttl_seconds?: number
+  second_stage_custom_rules?: RequestGuardJevCustomRule[]
 }
 
 export interface RequestGuardCircuitStatus {
@@ -608,6 +636,7 @@ export interface RequestGuardConfigData {
   config: RequestGuardConfig
   defaults?: RequestGuardConfig
   can_edit: boolean
+  node_name?: string
   jev_api_key_configured: boolean
   jev_api_key_source: string
   jev_api_key_masked: string
@@ -661,6 +690,7 @@ export interface RequestGuardOverviewData {
   second_stage_enabled: boolean
   second_stage_mode: RequestGuardSecondStageMode
   can_edit: boolean
+  node_name?: string
   jev_api_key_configured: boolean
   jev_api_key_source: string
   jev_api_key_masked: string
@@ -732,6 +762,7 @@ export interface RequestGuardEventPage {
 
 export type RequestGuardDecisionFilter =
   | ''
+  | 'flagged'
   | 'blocked'
   | 'rate_limited'
   | 'gray_tagged'

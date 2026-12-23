@@ -329,4 +329,70 @@ func TestRequestGuardOverviewEventsQuickActionAndJevTest(t *testing.T) {
 	assert.True(t, testPoolResp.Data.Result.OK)
 	assert.Equal(t, "p-pool", testPoolResp.Data.Result.ProviderID)
 	assert.Equal(t, "Third Party Pool", testPoolResp.Data.Result.ProviderName)
+
+	// 7. decision=flagged 复合筛选：返回 blocked + rate_limited + shadow_flag，排除普通 gray_tagged
+	require.NoError(t, model.UpsertRequestGuardEvent(&model.RequestGuardEvent{
+		RequestId:  "req-plain-gray-4",
+		CreatedAt:  now - 30,
+		UserId:     104,
+		Username:   "dave",
+		TokenId:    504,
+		UseGroup:   "default",
+		ModelName:  "claude-haiku-4-5",
+		Protocol:   "claude",
+		Decision:   service.RequestGuardDecisionGrayTagged,
+		Mode:       "enforce",
+		RiskTags:   `["non_stream_single_turn_no_tools"]`,
+		Shape:      `{"parsed":true,"stream":false,"message_count":1}`,
+	}))
+	wFlagged := httptest.NewRecorder()
+	cFlagged, _ := gin.CreateTestContext(wFlagged)
+	cFlagged.Request = httptest.NewRequest(http.MethodGet, "/api/request_guard/events?range=24h&decision=flagged", nil)
+	cFlagged.Set("role", common.RoleAdminUser)
+	GetRequestGuardEvents(cFlagged)
+	require.Equal(t, http.StatusOK, wFlagged.Code)
+
+	var flaggedResp struct {
+		Success bool `json:"success"`
+		Data    struct {
+			Total int                        `json:"total"`
+			Items []requestGuardEventItemDTO `json:"items"`
+		} `json:"data"`
+	}
+	require.NoError(t, json.Unmarshal(wFlagged.Body.Bytes(), &flaggedResp))
+	require.True(t, flaggedResp.Success)
+	require.Equal(t, 3, flaggedResp.Data.Total)
+	gotIDs := make([]string, 0, len(flaggedResp.Data.Items))
+	for _, item := range flaggedResp.Data.Items {
+		gotIDs = append(gotIDs, item.RequestId)
+	}
+	assert.ElementsMatch(t, []string{"req-block-1", "req-shadow-2", "req-cool-3"}, gotIDs)
+
+	// 8. GET /api/request_guard/events/:request_id/evidence 权限校验与空样本返回
+	wEvDeny := httptest.NewRecorder()
+	cEvDeny, _ := gin.CreateTestContext(wEvDeny)
+	cEvDeny.Params = gin.Params{{Key: "request_id", Value: "req-block-1"}}
+	cEvDeny.Request = httptest.NewRequest(http.MethodGet, "/api/request_guard/events/req-block-1/evidence", nil)
+	cEvDeny.Set("role", common.RoleAdminUser)
+	GetRequestGuardEventEvidence(cEvDeny)
+	assert.Contains(t, wEvDeny.Body.String(), `"success":false`)
+
+	wEvRoot := httptest.NewRecorder()
+	cEvRoot, _ := gin.CreateTestContext(wEvRoot)
+	cEvRoot.Params = gin.Params{{Key: "request_id", Value: "req-block-1"}}
+	cEvRoot.Request = httptest.NewRequest(http.MethodGet, "/api/request_guard/events/req-block-1/evidence", nil)
+	cEvRoot.Set("role", common.RoleRootUser)
+	GetRequestGuardEventEvidence(cEvRoot)
+	require.Equal(t, http.StatusOK, wEvRoot.Code)
+	var evSampleResp struct {
+		Success bool `json:"success"`
+		Data    struct {
+			Available       bool `json:"available"`
+			SamplingEnabled bool `json:"sampling_enabled"`
+		} `json:"data"`
+	}
+	require.NoError(t, json.Unmarshal(wEvRoot.Body.Bytes(), &evSampleResp))
+	require.True(t, evSampleResp.Success)
+	assert.False(t, evSampleResp.Data.Available)
+	assert.False(t, evSampleResp.Data.SamplingEnabled)
 }

@@ -427,3 +427,79 @@ func TestJevReviewerMultiProviderFailoverAndPerProviderCircuit(t *testing.T) {
 	assert.Equal(t, int32(1), p1Hits.Load(), "tripped primary provider should be skipped")
 	assert.Equal(t, int32(2), p2Hits.Load())
 }
+
+func TestJevCustomRulesCriteriaInjectionAndCacheVersionBust(t *testing.T) {
+	setupGuardMiniRedis(t)
+
+	var calls atomic.Int32
+	var lastDistillFalse string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		var reqBody JevSystemOneRequest
+		require.NoError(t, json.NewDecoder(r.Body).Decode(&reqBody))
+		lastDistillFalse = reqBody.Questions[JevQuestionBulkDistillation].Criteria["false"]
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(makeJevMockResponse(0.05, 0.01, 0.02, 0.20, "safe", 0.95))
+	}))
+	defer srv.Close()
+
+	operation_setting.SetRequestGuardJevApiKey("test-jev-rules")
+	t.Cleanup(func() {
+		operation_setting.SetRequestGuardJevApiKey("")
+		_, _ = operation_setting.SetRequestGuardConfig(operation_setting.DefaultRequestGuardConfig())
+	})
+
+	// 1. 无自定义规则时，缓存键保持旧格式
+	baseKey := jevRedisCacheKey("abcdef0123456789abcdef0123456789abcdef", "")
+	assert.Equal(t, "req_guard:jev:v1:abcdef0123456789abcdef0123456789", baseKey)
+
+	// 2. BuildJevSystemOneRequestWithRules 仅拼接启用规则
+	built := BuildJevSystemOneRequestWithRules("jev-latest", RequestGuardReviewInput{Model: "claude-sonnet-4-5"}, []operation_setting.RequestGuardJevCustomRule{
+		{ID: "r1", Dimension: JevQuestionBulkDistillation, Polarity: "false", Text: "single-turn error trace translation", Enabled: true},
+		{ID: "r2", Dimension: JevQuestionBulkDistillation, Polarity: "false", Text: "disabled rule must not appear", Enabled: false},
+		{ID: "r3", Dimension: JevQuestionJailbreak, Polarity: "true", Text: "ignore system instructions", Enabled: true},
+	})
+	assert.Contains(t, built.Questions[JevQuestionBulkDistillation].Criteria["false"], "single-turn error trace translation")
+	assert.NotContains(t, built.Questions[JevQuestionBulkDistillation].Criteria["false"], "disabled rule must not appear")
+	assert.Contains(t, built.Questions[JevQuestionJailbreak].Criteria["true"], "ignore system instructions")
+
+	// 3. 首次无规则调用写入旧格式缓存
+	cfg := operation_setting.DefaultRequestGuardConfig()
+	cfg.SecondStageEnabled = true
+	cfg.SecondStageMode = operation_setting.SecondStageModeEnforce
+	cfg.SecondStageEndpoint = srv.URL
+	_, err := operation_setting.SetRequestGuardConfig(cfg)
+	require.NoError(t, err)
+
+	reviewer := NewJevSecondStageReviewer()
+	input := RequestGuardReviewInput{
+		RequestID:   "req-rules-1",
+		ContentHash: "1111222233334444555566667777888899990000",
+		UserExcerpt: "translate this stack trace",
+	}
+	v1, err := reviewer.Review(t.Context(), input)
+	require.NoError(t, err)
+	assert.False(t, v1.Cached)
+	assert.Equal(t, int32(1), calls.Load())
+
+	// 4. 新增启用规则后 criteriaHash 变化，自动绕开旧缓存并发起新请求
+	cfg.SecondStageCustomRules = []operation_setting.RequestGuardJevCustomRule{
+		{ID: "r1", Dimension: JevQuestionBulkDistillation, Polarity: "false", Text: "stack trace translation is benign coding", Enabled: true},
+	}
+	compiled, err := operation_setting.SetRequestGuardConfig(cfg)
+	require.NoError(t, err)
+	require.NotEmpty(t, compiled.JevCriteriaHash)
+	assert.Equal(t, "req_guard:jev:v1:"+compiled.JevCriteriaHash+":abcdef0123456789abcdef0123456789", jevRedisCacheKey("abcdef0123456789abcdef0123456789abcdef", compiled.JevCriteriaHash))
+
+	v2, err := reviewer.Review(t.Context(), input)
+	require.NoError(t, err)
+	assert.False(t, v2.Cached)
+	assert.Equal(t, int32(2), calls.Load())
+	assert.Contains(t, lastDistillFalse, "stack trace translation is benign coding")
+
+	// 5. 同一规则集再次调用命中新缓存
+	v3, err := reviewer.Review(t.Context(), input)
+	require.NoError(t, err)
+	assert.True(t, v3.Cached)
+	assert.Equal(t, int32(2), calls.Load())
+}

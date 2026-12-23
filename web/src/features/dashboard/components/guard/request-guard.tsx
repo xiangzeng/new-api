@@ -42,16 +42,17 @@ import { GuardOverviewPanel } from './guard-overview-panel'
 type GuardView = 'posture' | 'config'
 
 /**
- * Admin-only Request Guard tab inside Dashboard:
- * - Risk posture overview & mode switches + Jev health check
- * - Intercept & Shadow review workbench (no prompt content)
- * - Rules & Stage 2 Jev configuration (root writable, admin read-only)
+ * Admin-only Request Guard tab inside Dashboard (Scheme A: top-to-bottom narrative flow):
+ * - One-glance status banner + two defense-line mode cards + 4 plain KPI cards + 4 risk bars
+ * - Human review workbench defaulting to flagged high-risk events
+ * - Secondary tab housing upstream keys, AI knowledge base, sampling switch, thresholds & policies
  */
 export function RequestGuard() {
   const { t } = useTranslation()
   const queryClient = useQueryClient()
   const [view, setView] = useState<GuardView>('posture')
   const [range, setRange] = useState<RequestGuardTimeRange>('24h')
+  const [focusTarget, setFocusTarget] = useState<'kb' | null>(null)
 
   const configQuery = useQuery({
     queryKey: [...REQUEST_GUARD_QUERY_KEY, 'config'],
@@ -72,7 +73,24 @@ export function RequestGuard() {
     void queryClient.invalidateQueries({ queryKey: REQUEST_GUARD_QUERY_KEY })
   }, [queryClient])
 
+  const handleJumpToKB = useCallback(() => {
+    setFocusTarget('kb')
+    setView('config')
+  }, [])
+
+  const handleFocusHandled = useCallback(() => {
+    setFocusTarget(null)
+  }, [])
+
   const isFetching = configQuery.isFetching || overviewQuery.isFetching
+  const canEdit = Boolean(
+    configQuery.data?.can_edit ?? overviewQuery.data?.can_edit
+  )
+  const currentNode =
+    configQuery.data?.node_name ?? overviewQuery.data?.node_name ?? ''
+  const samplingEnabled = Boolean(
+    configQuery.data?.config?.second_stage_evidence_sampling_enabled
+  )
 
   return (
     <div className='space-y-3 sm:space-y-4'>
@@ -82,11 +100,11 @@ export function RequestGuard() {
           <TabsList>
             <TabsTrigger value='posture' className='gap-1.5 text-xs'>
               <ShieldAlert className='size-3.5' />
-              {t('Posture & Review')}
+              {t('Safety Overview & Review')}
             </TabsTrigger>
             <TabsTrigger value='config' className='gap-1.5 text-xs'>
               <Settings2 className='size-3.5' />
-              {t('Rules & Stage 2 Config')}
+              {t('Rules, Upstream Keys & AI Knowledge')}
             </TabsTrigger>
           </TabsList>
         </Tabs>
@@ -131,15 +149,18 @@ export function RequestGuard() {
           <GuardEventsTable
             range={range}
             config={configQuery.data?.config}
-            canEdit={Boolean(
-              configQuery.data?.can_edit ?? overviewQuery.data?.can_edit
-            )}
+            canEdit={canEdit}
+            currentNode={currentNode}
+            samplingEnabled={samplingEnabled}
+            onJumpToKB={handleJumpToKB}
           />
         </>
       ) : (
         <GuardConfigPanel
           configData={configQuery.data}
           loading={configQuery.isLoading}
+          focusTarget={focusTarget}
+          onFocusHandled={handleFocusHandled}
         />
       )}
     </div>

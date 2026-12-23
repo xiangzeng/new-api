@@ -94,12 +94,22 @@ type JevRawScores struct {
 	OutputTokens        int                `json:"output_tokens,omitempty"`
 }
 
-// BuildJevSystemOneRequest 构造单次并行 5 题（4 noul + 1 choice）的 System One 请求体（Pay for State Once）。
+// BuildJevSystemOneRequest 构造单次并行 5 题（4 noul + 1 choice）的 System One 请求体（Pay for State Once），
+// 自动附加当前热配置中已启用的 Jev 判别知识库规则。
 func BuildJevSystemOneRequest(model string, input RequestGuardReviewInput) JevSystemOneRequest {
+	var rules []operation_setting.RequestGuardJevCustomRule
+	if compiled := operation_setting.GetRequestGuardConfig(); compiled != nil {
+		rules = compiled.EnabledJevCustomRules
+	}
+	return BuildJevSystemOneRequestWithRules(model, input, rules)
+}
+
+// BuildJevSystemOneRequestWithRules 构造附带自定义判别知识库规则的 System One 请求体。
+func BuildJevSystemOneRequestWithRules(model string, input RequestGuardReviewInput, rules []operation_setting.RequestGuardJevCustomRule) JevSystemOneRequest {
 	if strings.TrimSpace(model) == "" {
 		model = operation_setting.DefaultJevModel
 	}
-	return JevSystemOneRequest{
+	req := JevSystemOneRequest{
 		Model: model,
 		State: JevStatePayload{
 			Model:         input.Model,
@@ -159,6 +169,39 @@ func BuildJevSystemOneRequest(model string, input RequestGuardReviewInput) JevSy
 			},
 		},
 	}
+
+	if len(rules) > 0 {
+		grouped := make(map[string]map[string][]string)
+		for _, r := range rules {
+			if !r.Enabled {
+				continue
+			}
+			dim := strings.ToLower(strings.TrimSpace(r.Dimension))
+			polarity := strings.ToLower(strings.TrimSpace(r.Polarity))
+			text := strings.TrimSpace(r.Text)
+			if text == "" || (polarity != "true" && polarity != "false") {
+				continue
+			}
+			if _, ok := req.Questions[dim]; !ok {
+				continue
+			}
+			if grouped[dim] == nil {
+				grouped[dim] = make(map[string][]string)
+			}
+			grouped[dim][polarity] = append(grouped[dim][polarity], text)
+		}
+		for dim, polarities := range grouped {
+			q := req.Questions[dim]
+			for polarity, texts := range polarities {
+				if base, ok := q.Criteria[polarity]; ok && len(texts) > 0 {
+					q.Criteria[polarity] = base + " Additional policy rules: " + strings.Join(texts, "; ")
+				}
+			}
+			req.Questions[dim] = q
+		}
+	}
+
+	return req
 }
 
 // ParseJevSystemOneResponse 解析 Jev 响应并提取规范化原始分数。
@@ -597,11 +640,15 @@ func TestJevConnection(ctx context.Context, providerID, endpoint, apiKey, modelN
 	return lastRes
 }
 
-func jevRedisCacheKey(contentHash string) string {
+func jevRedisCacheKey(contentHash, criteriaHash string) string {
 	if contentHash == "" {
 		return ""
 	}
-	return fmt.Sprintf("req_guard:jev:%s:%s", JevPromptVersion, contentHash[:min(len(contentHash), 32)])
+	shortHash := contentHash[:min(len(contentHash), 32)]
+	if criteriaHash != "" {
+		return fmt.Sprintf("req_guard:jev:%s:%s:%s", JevPromptVersion, criteriaHash, shortHash)
+	}
+	return fmt.Sprintf("req_guard:jev:%s:%s", JevPromptVersion, shortHash)
 }
 
 // Review 执行 Jev 二审：先读 Redis 缓存 → singleflight 合并并发 → 按优先级顺序轮询上游池（单节点独立熔断自动回退）→ 写回 Redis 原始分数 → 按当前阈值判定。
@@ -612,9 +659,10 @@ func (r *JevSecondStageReviewer) Review(ctx context.Context, input RequestGuardR
 		return nil, nil
 	}
 	cfg := compiled.Config
+	criteriaHash := compiled.JevCriteriaHash
 
 	// (1) 优先查 Redis 原始分数缓存（即使熔断期也可继续享受缓存命中）
-	cacheKey := jevRedisCacheKey(input.ContentHash)
+	cacheKey := jevRedisCacheKey(input.ContentHash, criteriaHash)
 	if cfg.SecondStageCacheTTLSeconds > 0 && cacheKey != "" {
 		if cachedRaw, ok := r.readRedisCache(ctx, cacheKey); ok {
 			return EvaluateJevVerdict(cachedRaw, cfg, true, r.nowFunc().Sub(started).Milliseconds()), nil
@@ -645,6 +693,9 @@ func (r *JevSecondStageReviewer) Review(ctx context.Context, input RequestGuardR
 	}
 	if sfKey == "" {
 		sfKey = common.GetUUID()
+	}
+	if criteriaHash != "" {
+		sfKey = criteriaHash + ":" + sfKey
 	}
 
 	perAttemptTimeout := time.Duration(cfg.SecondStageTimeoutMs) * time.Millisecond
