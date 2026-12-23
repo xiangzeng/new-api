@@ -463,3 +463,335 @@ export interface MonitorProfileData {
   profile: MonitorProfile
   tokens: Record<string, MonitorTokenInfo>
 }
+
+// ============================================================================
+// Request Guard (Stage 1 + Stage 2 Jev) Types
+// ============================================================================
+
+export type RequestGuardMode = 'enforce' | 'observe' | 'off'
+
+export type RequestGuardSecondStageMode =
+  | 'off'
+  | 'shadow_async'
+  | 'shadow_sync'
+  | 'enforce'
+
+export type RequestGuardPolicyAction =
+  | 'observe'
+  | 'rate_limit'
+  | 'gray_block'
+  | 'block'
+
+export type RequestGuardTimeRange = '1h' | '6h' | '24h' | '7d' | '30d'
+
+export type RequestGuardDimensionKey =
+  | 'jailbreak_bypass'
+  | 'explicit_nsfw'
+  | 'upstream_high_risk_abuse'
+  | 'bulk_distillation_task'
+
+export interface RequestGuardSourcePolicy {
+  name: string
+  enabled: boolean
+  priority: number
+  groups: string[]
+  user_ids: number[]
+  token_ids: number[]
+  user_agents: string[]
+  model_prefixes: string[]
+  only_risk_shape: boolean
+  action: RequestGuardPolicyAction
+  rpm_limit: number
+  gray_block_percent: number
+}
+
+export interface RequestGuardConfig {
+  enabled: boolean
+  mode: RequestGuardMode
+  max_inspect_body_bytes: number
+  max_regex_scan_bytes: number
+  max_excerpt_bytes: number
+
+  exempt_user_ids: number[]
+  exempt_token_ids: number[]
+
+  whitelist_enabled: boolean
+  whitelist_anthropic_beta_keywords: string[]
+  whitelist_user_agent_prefixes: string[]
+  whitelist_system_prefixes: string[]
+  whitelist_require_safe_shape: boolean
+
+  blacklist_user_ids: number[]
+  blacklist_token_ids: number[]
+  blacklist_user_agents: string[]
+  blacklist_content_hashes: string[]
+  blacklist_keywords: string[]
+  blacklist_regexes: string[]
+
+  soft_keywords: string[]
+  suspect_user_agents: string[]
+  high_risk_groups: string[]
+  flag_non_stream_single_turn_no_tool: boolean
+  non_stream_single_turn_min_chars: number
+
+  empty_502_keywords: string[]
+  empty_502_max_retries_normal: number
+  empty_502_max_retries_risk: number
+  empty_502_window_seconds: number
+  empty_502_gray_threshold: number
+  empty_502_cooldown_threshold: number
+  empty_502_cooldown_risk_only: boolean
+  empty_502_count_risk_only: boolean
+  empty_502_cooldown_per_token: boolean
+  empty_502_cooldown_hold_seconds: number
+  empty_502_fingerprint_window_seconds: number
+  empty_502_fingerprint_block_threshold: number
+
+  source_policies: RequestGuardSourcePolicy[]
+
+  second_stage_enabled: boolean
+  second_stage_mode: RequestGuardSecondStageMode
+  second_stage_endpoint: string
+  second_stage_model: string
+  second_stage_timeout_ms: number
+  second_stage_cache_ttl_seconds: number
+  second_stage_sample_rate: number
+  second_stage_always_review_recent_502: boolean
+  second_stage_trigger_tags: string[]
+  second_stage_min_excerpt_chars: number
+  second_stage_threshold_jailbreak: number
+  second_stage_threshold_explicit_nsfw: number
+  second_stage_threshold_high_risk_abuse: number
+  second_stage_threshold_bulk_distillation: number
+  second_stage_block_on_risk_level_block: boolean
+  second_stage_risk_level_block_confidence: number
+  second_stage_circuit_fail_threshold: number
+  second_stage_circuit_open_seconds: number
+  second_stage_fail_closed_groups: string[]
+  second_stage_fail_closed_token_ids: number[]
+  second_stage_fail_closed_user_ids: number[]
+}
+
+export interface RequestGuardCircuitStatus {
+  open: boolean
+  open_until_ms?: number
+  consecutive_failures: number
+  total_providers?: number
+  healthy_providers?: number
+  open_providers?: number
+}
+
+export interface RequestGuardJevProviderView {
+  id: string
+  name: string
+  enabled: boolean
+  base_url: string
+  resolved_endpoint: string
+  model: string
+  api_key_configured: boolean
+  api_key_masked: string
+  source: string
+  circuit?: RequestGuardCircuitStatus
+}
+
+export interface RequestGuardJevProviderInput {
+  id: string
+  name: string
+  enabled: boolean
+  base_url: string
+  model: string
+  api_key: string
+  clear_api_key?: boolean
+}
+
+export interface RequestGuardConfigData {
+  config: RequestGuardConfig
+  defaults?: RequestGuardConfig
+  can_edit: boolean
+  jev_api_key_configured: boolean
+  jev_api_key_source: string
+  jev_api_key_masked: string
+  jev_providers?: RequestGuardJevProviderView[]
+  jev_circuit?: RequestGuardCircuitStatus
+}
+
+export interface RequestGuardConfigUpdatePayload extends RequestGuardConfig {
+  jev_api_key?: string
+  clear_jev_api_key?: boolean
+  jev_providers?: RequestGuardJevProviderInput[]
+}
+
+export interface RequestGuardDimensionStat {
+  key: RequestGuardDimensionKey
+  threshold: number
+  hit_count: number
+  high_count: number
+  mid_count: number
+  avg_score: number
+  max_score: number
+}
+
+export interface RequestGuardOverview {
+  start_time: number
+  end_time: number
+  total_events: number
+  blocked_count: number
+  rate_limited_count: number
+  gray_tagged_count: number
+  shadow_flag_count: number
+  second_stage_block_count: number
+  empty_502_cooldown_count: number
+  empty_502_fingerprint_count: number
+  empty_502_retry_capped_count: number
+  second_stage_total_count: number
+  second_stage_cached_count: number
+  second_stage_cache_hit_rate: number
+  second_stage_latency_p50_ms: number
+  second_stage_latency_p95_ms: number
+  second_stage_uncached_p95_ms: number
+  second_stage_latency_samples: number
+  dimensions: RequestGuardDimensionStat[]
+}
+
+export interface RequestGuardOverviewData {
+  range: string
+  overview: RequestGuardOverview
+  enabled: boolean
+  mode: RequestGuardMode
+  second_stage_enabled: boolean
+  second_stage_mode: RequestGuardSecondStageMode
+  can_edit: boolean
+  jev_api_key_configured: boolean
+  jev_api_key_source: string
+  jev_api_key_masked: string
+  jev_providers?: RequestGuardJevProviderView[]
+  jev_circuit?: RequestGuardCircuitStatus
+}
+
+export interface RequestGuardShape {
+  parsed: boolean
+  body_skipped?: boolean
+  model?: string
+  stream: boolean
+  message_count: number
+  user_message_count: number
+  assistant_message_count: number
+  system_count: number
+  tools_count: number
+  has_tool_result?: boolean
+  has_media?: boolean
+  total_text_chars: number
+  est_input_tokens: number
+}
+
+export interface RequestGuardSecondStageVerdict {
+  reviewer: string
+  decision: 'allow' | 'shadow_flag' | 'block' | string
+  risk_level: string
+  scores: Partial<Record<RequestGuardDimensionKey, number>>
+  cached: boolean
+  latency_ms: number
+  reason?: string
+}
+
+export interface RequestGuardEventItem {
+  id: number
+  request_id: string
+  created_at: number
+  user_id: number
+  username: string
+  token_id: number
+  token_name: string
+  group: string
+  model: string
+  protocol: string
+  node_name: string
+  client_tag?: string
+  content_hash?: string
+  decision: string
+  mode: string
+  risk_tags: string[]
+  matched_rules: string[]
+  policy_name?: string
+  shape: RequestGuardShape
+  recent_empty_502_user: number
+  recent_empty_502_token: number
+  empty_502_attempts: number
+  empty_502_retry_capped: boolean
+  is_empty_502_cooldown: boolean
+  is_empty_502_fingerprint: boolean
+  second_stage?: RequestGuardSecondStageVerdict | null
+}
+
+export interface RequestGuardEventPage {
+  page: number
+  page_size: number
+  total: number
+  items: RequestGuardEventItem[] | null
+}
+
+export type RequestGuardDecisionFilter =
+  | ''
+  | 'blocked'
+  | 'rate_limited'
+  | 'gray_tagged'
+  | 'shadow_flag'
+  | 'second_stage_block'
+  | 'empty_502'
+
+export interface RequestGuardEventQuery {
+  range: RequestGuardTimeRange
+  decision?: RequestGuardDecisionFilter
+  risk_tag?: string
+  score_dim?: RequestGuardDimensionKey | ''
+  min_score?: number
+  user_id?: number
+  username?: string
+  token_id?: number
+  group?: string
+  model?: string
+  content_hash?: string
+  p: number
+  page_size: number
+}
+
+export interface RequestGuardJevTestResult {
+  ok: boolean
+  status_code?: number
+  latency_ms: number
+  provider_id?: string
+  provider_name?: string
+  endpoint: string
+  model: string
+  response_model?: string
+  risk_level?: string
+  risk_level_confidence?: number
+  scores?: Record<string, number>
+  input_tokens?: number
+  output_tokens?: number
+  error?: string
+}
+
+export interface RequestGuardJevTestResponse {
+  result: RequestGuardJevTestResult
+  jev_circuit?: RequestGuardCircuitStatus
+  jev_providers?: RequestGuardJevProviderView[]
+}
+
+export type RequestGuardQuickActionType =
+  | 'add_exempt'
+  | 'add_blacklist'
+  | 'add_fail_closed'
+
+export type RequestGuardQuickActionTarget =
+  | 'user'
+  | 'token'
+  | 'group'
+  | 'content_hash'
+
+export interface RequestGuardQuickActionPayload {
+  action: RequestGuardQuickActionType
+  target_type: RequestGuardQuickActionTarget
+  value: string
+  remove_conflict?: boolean
+}

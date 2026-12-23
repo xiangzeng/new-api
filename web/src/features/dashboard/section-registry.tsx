@@ -51,11 +51,17 @@ const DASHBOARD_SECTIONS = [
     adminOnly: true,
     build: () => null,
   },
+  {
+    id: 'guard',
+    titleKey: 'Request Guard',
+    adminOnly: true,
+    build: () => null,
+  },
 ] as const
 
 export type DashboardSectionId = (typeof DASHBOARD_SECTIONS)[number]['id']
 
-const ADMIN_ONLY_SECTIONS = new Set<string>(['users', 'monitor'])
+const ADMIN_ONLY_SECTIONS = new Set<string>(['users', 'monitor', 'guard'])
 
 const dashboardRegistry = createSectionRegistry<
   DashboardSectionId,

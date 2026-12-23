@@ -353,6 +353,7 @@ func TestRequestGuardSecondStageHook(t *testing.T) {
 	setupGuardMiniRedis(t)
 	cfg := operation_setting.DefaultRequestGuardConfig()
 	cfg.SecondStageEnabled = true
+	cfg.SecondStageMode = operation_setting.SecondStageModeEnforce
 	compiled, err := operation_setting.CompileRequestGuardConfig(cfg)
 	require.NoError(t, err)
 

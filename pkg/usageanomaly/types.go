@@ -94,6 +94,9 @@ const ActionConfigUpdate = "usage_anomaly.config_update"
 // ActionRequestGuardConfigUpdate 修改请求风控初筛规则时写入的审计动作。
 const ActionRequestGuardConfigUpdate = "request_guard.config_update"
 
+// ActionRequestGuardQuickAction 复核台一键快捷处置时写入的审计动作。
+const ActionRequestGuardQuickAction = "request_guard.quick_action"
+
 // ActionLevel 一类事件怎么处理：推送（warn）、只进看板（info）、不记录。
 type ActionLevel string
 

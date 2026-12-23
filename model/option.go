@@ -630,6 +630,16 @@ func handleConfigUpdate(key, value string) bool {
 		}
 		return true
 	}
+	if key == operation_setting.RequestGuardJevApiKeyOptionKey {
+		operation_setting.SetRequestGuardJevApiKey(value)
+		return true
+	}
+	if key == operation_setting.RequestGuardJevProvidersOptionKey {
+		if err := operation_setting.LoadRequestGuardJevProvidersFromJSONString(value); err != nil {
+			common.SysError("failed to load request guard jev providers: " + err.Error())
+		}
+		return true
+	}
 
 	parts := strings.SplitN(key, ".", 2)
 	if len(parts) != 2 {

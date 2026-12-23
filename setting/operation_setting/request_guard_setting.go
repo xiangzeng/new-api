@@ -2,9 +2,12 @@ package operation_setting
 
 import (
 	"fmt"
+	"net/url"
+	"os"
 	"regexp"
 	"sort"
 	"strings"
+	"sync"
 	"sync/atomic"
 
 	"github.com/QuantumNous/new-api/common"
@@ -13,6 +16,14 @@ import (
 // RequestGuardOptionKey 存储在 options 表中的请求风控初筛配置键。
 // 只能通过 /api/request_guard/config 修改，避免被通用设置接口绕过校验。
 const RequestGuardOptionKey = "RequestGuardConfig"
+
+// RequestGuardJevApiKeyOptionKey 存储在 options 表中的单节点 Jev API Key（向后兼容旧配置）。
+// 后缀为 Key，自动被 GET /api/option/ 过滤隐藏；仅允许通过 /api/request_guard/config 更新。
+const RequestGuardJevApiKeyOptionKey = "RequestGuardJevApiKey"
+
+// RequestGuardJevProvidersOptionKey 存储在 options 表中的多上游 Jev 节点配置（含各节点 API Key）。
+// 后缀为 Key，自动被 GET /api/option/ 过滤隐藏；仅允许通过 /api/request_guard/config 更新。
+const RequestGuardJevProvidersOptionKey = "RequestGuardJevProvidersKey"
 
 const (
 	RequestGuardModeEnforce = "enforce"
@@ -23,7 +34,38 @@ const (
 	RequestGuardActionRateLimit = "rate_limit"
 	RequestGuardActionGrayBlock = "gray_block"
 	RequestGuardActionBlock     = "block"
+
+	SecondStageModeOff         = "off"
+	SecondStageModeShadowAsync = "shadow_async"
+	SecondStageModeShadowSync  = "shadow_sync"
+	SecondStageModeEnforce     = "enforce"
+
+	DefaultJevEndpoint = "https://api.typesafe.ai/v1/systemone"
+	DefaultJevModel    = "jev-latest"
 )
+
+// RequestGuardJevProvider 单个 Jev 二审上游节点配置（支持官方多 Key 回退与第三方 Jev 号池混合接入）。
+type RequestGuardJevProvider struct {
+	ID      string `json:"id"`
+	Name    string `json:"name"`
+	Enabled bool   `json:"enabled"`
+	BaseURL string `json:"base_url"` // 留空使用官方地址；支持填 Base URL 或完整 /v1/systemone 路径
+	Model   string `json:"model"`    // 留空沿用全局 second_stage_model
+	ApiKey  string `json:"api_key"`  // 仅持久化于敏感键 RequestGuardJevProvidersKey，不对外返回明文
+}
+
+// MaskedRequestGuardJevProvider 对管理端返回的脱敏上游节点视图（绝不含明文 api_key）。
+type MaskedRequestGuardJevProvider struct {
+	ID               string `json:"id"`
+	Name             string `json:"name"`
+	Enabled          bool   `json:"enabled"`
+	BaseURL          string `json:"base_url"`
+	ResolvedEndpoint string `json:"resolved_endpoint"`
+	Model            string `json:"model"`
+	ApiKeyConfigured bool   `json:"api_key_configured"`
+	ApiKeyMasked     string `json:"api_key_masked"`
+	Source           string `json:"source"` // provider | option | env
+}
 
 // RequestGuardSourcePolicy 按来源/分组/模型配置的限流或灰度拦截策略。
 type RequestGuardSourcePolicy struct {
@@ -91,8 +133,28 @@ type RequestGuardConfig struct {
 	// 高危来源/分组策略
 	SourcePolicies []RequestGuardSourcePolicy `json:"source_policies"`
 
-	// 二审扩展（阶段 2 #372 接 Jev）
-	SecondStageEnabled bool `json:"second_stage_enabled"`
+	// 二审扩展（阶段 2 #372 接 TypeSafe AI Jev）
+	SecondStageEnabled                   bool     `json:"second_stage_enabled"`
+	SecondStageMode                      string   `json:"second_stage_mode"`                         // off | shadow_async | shadow_sync | enforce
+	SecondStageEndpoint                  string   `json:"second_stage_endpoint"`                     // 默认 https://api.typesafe.ai/v1/systemone
+	SecondStageModel                     string   `json:"second_stage_model"`                        // 默认 jev-latest
+	SecondStageTimeoutMs                 int      `json:"second_stage_timeout_ms"`                   // 默认 1500
+	SecondStageCacheTTLSeconds           int      `json:"second_stage_cache_ttl_seconds"`            // 默认 600
+	SecondStageSampleRate                float64  `json:"second_stage_sample_rate"`                  // [0, 1], 默认 1.0
+	SecondStageAlwaysReviewRecent502     bool     `json:"second_stage_always_review_recent_502"`     // 默认 true
+	SecondStageTriggerTags               []string `json:"second_stage_trigger_tags"`                 // 为空时覆盖全部灰区标签
+	SecondStageMinExcerptChars           int      `json:"second_stage_min_excerpt_chars"`            // 默认 0
+	SecondStageThresholdJailbreak        float64  `json:"second_stage_threshold_jailbreak"`          // 0=关闭该维度，否则 [0.05, 1.0]
+	SecondStageThresholdExplicitNSFW     float64  `json:"second_stage_threshold_explicit_nsfw"`      // 0=关闭该维度，否则 [0.05, 1.0]
+	SecondStageThresholdHighRiskAbuse    float64  `json:"second_stage_threshold_high_risk_abuse"`    // 0=关闭该维度，否则 [0.05, 1.0]
+	SecondStageThresholdBulkDistillation float64  `json:"second_stage_threshold_bulk_distillation"`  // 0=关闭该维度，否则 [0.05, 1.0]
+	SecondStageBlockOnRiskLevelBlock     bool     `json:"second_stage_block_on_risk_level_block"`    // 是否允许 choice=block 独立触发拦截
+	SecondStageRiskLevelBlockConfidence  float64  `json:"second_stage_risk_level_block_confidence"`  // choice=block 最小置信度
+	SecondStageCircuitFailThreshold      int      `json:"second_stage_circuit_fail_threshold"`       // 连续失败多少次熔断
+	SecondStageCircuitOpenSeconds        int      `json:"second_stage_circuit_open_seconds"`         // 熔断冷却时长（秒）
+	SecondStageFailClosedGroups          []string `json:"second_stage_fail_closed_groups"`           // enforce 下 Jev 异常时 fail-closed 分组
+	SecondStageFailClosedTokenIDs        []int    `json:"second_stage_fail_closed_token_ids"`        // enforce 下 Jev 异常时 fail-closed 令牌
+	SecondStageFailClosedUserIDs         []int    `json:"second_stage_fail_closed_user_ids"`         // enforce 下 Jev 异常时 fail-closed 用户
 }
 
 // CompiledSourcePolicy 预编译后的来源策略，热路径只读无锁访问。
@@ -122,14 +184,302 @@ type CompiledRequestGuardConfig struct {
 	WhitelistUAPrefixes   []string
 	WhitelistSysPrefixes  []string
 
-	SoftKeywords      []string
-	SuspectUAs        []string
-	HighRiskGroupSet  map[string]bool
-	Empty502Keywords  []string
-	CompiledPolicies  []CompiledSourcePolicy
+	SoftKeywords                  []string
+	SuspectUAs                    []string
+	HighRiskGroupSet              map[string]bool
+	Empty502Keywords              []string
+	CompiledPolicies              []CompiledSourcePolicy
+	SecondStageTriggerTagSet      map[string]bool
+	SecondStageFailClosedGroupSet map[string]bool
+	SecondStageFailClosedTokenSet map[int]bool
+	SecondStageFailClosedUserSet  map[int]bool
 }
 
-var requestGuardSnapshot atomic.Pointer[CompiledRequestGuardConfig]
+var (
+	requestGuardSnapshot     atomic.Pointer[CompiledRequestGuardConfig]
+	requestGuardJevKeyMu     sync.RWMutex
+	requestGuardJevKeyVal    string
+	requestGuardJevProviders []RequestGuardJevProvider
+)
+
+// NormalizeJevEndpoint 将用户填写的 Base URL 或完整路径规范化为 Jev System One 接口地址：
+// - 留空：默认官方 https://api.typesafe.ai/v1/systemone
+// - 仅域名（如 https://pool.example.com）：自动补全 /v1/systemone
+// - 以 /v1 结尾（如 https://pool.example.com/v1）：自动补全 /systemone
+// - 其他含明确路径的地址：原样保留
+func NormalizeJevEndpoint(raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return DefaultJevEndpoint
+	}
+	trimmed = strings.TrimRight(trimmed, "/")
+	u, err := url.Parse(trimmed)
+	if err != nil || u.Scheme == "" || u.Host == "" {
+		return trimmed
+	}
+	p := strings.TrimRight(u.Path, "/")
+	switch p {
+	case "":
+		u.Path = "/v1/systemone"
+		return u.String()
+	case "/v1":
+		u.Path = "/v1/systemone"
+		return u.String()
+	default:
+		return trimmed
+	}
+}
+
+func MaskSecretKey(key string) string {
+	key = strings.TrimSpace(key)
+	if key == "" {
+		return ""
+	}
+	if len(key) <= 8 {
+		return "***"
+	}
+	return key[:4] + "..." + key[len(key)-4:]
+}
+
+func IsMaskedSecretPlaceholder(s string) bool {
+	trimmed := strings.TrimSpace(s)
+	return trimmed == "" || trimmed == "***" || strings.Contains(trimmed, "...")
+}
+
+func ValidateRequestGuardJevProviders(in []RequestGuardJevProvider) ([]RequestGuardJevProvider, error) {
+	if len(in) > 16 {
+		return nil, fmt.Errorf("jev_providers exceeds max 16 entries")
+	}
+	seenID := make(map[string]bool, len(in))
+	out := make([]RequestGuardJevProvider, 0, len(in))
+	for i, p := range in {
+		id := strings.TrimSpace(p.ID)
+		if id == "" || seenID[id] {
+			id = fmt.Sprintf("jev-%d-%s", i+1, common.GetUUID()[:8])
+		}
+		seenID[id] = true
+		name := strings.TrimSpace(p.Name)
+		if name == "" {
+			name = fmt.Sprintf("Jev #%d", i+1)
+		}
+		baseURL := strings.TrimSpace(p.BaseURL)
+		if baseURL != "" && !strings.HasPrefix(baseURL, "https://") && !strings.HasPrefix(baseURL, "http://") {
+			return nil, fmt.Errorf("jev_providers[%d] (%s): base_url must start with https:// or http://", i, name)
+		}
+		out = append(out, RequestGuardJevProvider{
+			ID:      id,
+			Name:    name,
+			Enabled: p.Enabled,
+			BaseURL: baseURL,
+			Model:   strings.TrimSpace(p.Model),
+			ApiKey:  strings.TrimSpace(p.ApiKey),
+		})
+	}
+	return out, nil
+}
+
+func SetRequestGuardJevProviders(providers []RequestGuardJevProvider) {
+	copied := make([]RequestGuardJevProvider, len(providers))
+	copy(copied, providers)
+	requestGuardJevKeyMu.Lock()
+	requestGuardJevProviders = copied
+	requestGuardJevKeyMu.Unlock()
+}
+
+func LoadRequestGuardJevProvidersFromJSONString(raw string) error {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" || trimmed == "[]" || trimmed == "null" {
+		SetRequestGuardJevProviders(nil)
+		return nil
+	}
+	var providers []RequestGuardJevProvider
+	if err := common.UnmarshalJsonStr(trimmed, &providers); err != nil {
+		return fmt.Errorf("parse %s: %w", RequestGuardJevProvidersOptionKey, err)
+	}
+	validated, err := ValidateRequestGuardJevProviders(providers)
+	if err != nil {
+		return err
+	}
+	SetRequestGuardJevProviders(validated)
+	return nil
+}
+
+func GetRequestGuardJevProviders() []RequestGuardJevProvider {
+	requestGuardJevKeyMu.RLock()
+	defer requestGuardJevKeyMu.RUnlock()
+	if len(requestGuardJevProviders) == 0 {
+		return nil
+	}
+	out := make([]RequestGuardJevProvider, len(requestGuardJevProviders))
+	copy(out, requestGuardJevProviders)
+	return out
+}
+
+// GetEffectiveJevProviders 返回运行时按优先级排序的可用 Jev 上游列表。
+// 优先使用多上游配置（已启用且含有效 ApiKey）；未配置多上游时自动回落至旧单键或环境变量 JEV_API_KEY。
+func GetEffectiveJevProviders(cfg RequestGuardConfig) []RequestGuardJevProvider {
+	stored := GetRequestGuardJevProviders()
+	if len(stored) > 0 {
+		active := make([]RequestGuardJevProvider, 0, len(stored))
+		for _, p := range stored {
+			if !p.Enabled || strings.TrimSpace(p.ApiKey) == "" {
+				continue
+			}
+			ep := NormalizeJevEndpoint(p.BaseURL)
+			if strings.TrimSpace(p.BaseURL) == "" && strings.TrimSpace(cfg.SecondStageEndpoint) != "" {
+				ep = NormalizeJevEndpoint(cfg.SecondStageEndpoint)
+			}
+			mdl := strings.TrimSpace(p.Model)
+			if mdl == "" {
+				mdl = strings.TrimSpace(cfg.SecondStageModel)
+			}
+			if mdl == "" {
+				mdl = DefaultJevModel
+			}
+			active = append(active, RequestGuardJevProvider{
+				ID:      p.ID,
+				Name:    p.Name,
+				Enabled: true,
+				BaseURL: ep,
+				Model:   mdl,
+				ApiKey:  p.ApiKey,
+			})
+		}
+		if len(active) > 0 {
+			return active
+		}
+	}
+
+	legacyKey := GetRequestGuardJevApiKey()
+	if legacyKey == "" {
+		return nil
+	}
+	mdl := strings.TrimSpace(cfg.SecondStageModel)
+	if mdl == "" {
+		mdl = DefaultJevModel
+	}
+	return []RequestGuardJevProvider{
+		{
+			ID:      "default",
+			Name:    "Default",
+			Enabled: true,
+			BaseURL: NormalizeJevEndpoint(cfg.SecondStageEndpoint),
+			Model:   mdl,
+			ApiKey:  legacyKey,
+		},
+	}
+}
+
+// GetMaskedRequestGuardJevProviders 返回脱敏后的多上游列表；若未配置多上游但存在旧键/环境变量，
+// 返回空列表由前端展示兼容状态，或可调用方直接据此渲染列表。
+func GetMaskedRequestGuardJevProviders(cfg RequestGuardConfig) []MaskedRequestGuardJevProvider {
+	stored := GetRequestGuardJevProviders()
+	out := make([]MaskedRequestGuardJevProvider, 0, len(stored))
+	for _, p := range stored {
+		ep := NormalizeJevEndpoint(p.BaseURL)
+		if strings.TrimSpace(p.BaseURL) == "" && strings.TrimSpace(cfg.SecondStageEndpoint) != "" {
+			ep = NormalizeJevEndpoint(cfg.SecondStageEndpoint)
+		}
+		out = append(out, MaskedRequestGuardJevProvider{
+			ID:               p.ID,
+			Name:             p.Name,
+			Enabled:          p.Enabled,
+			BaseURL:          p.BaseURL,
+			ResolvedEndpoint: ep,
+			Model:            p.Model,
+			ApiKeyConfigured: strings.TrimSpace(p.ApiKey) != "",
+			ApiKeyMasked:     MaskSecretKey(p.ApiKey),
+			Source:           "provider",
+		})
+	}
+	return out
+}
+
+func FindRequestGuardJevProviderByID(id string, cfg RequestGuardConfig) (RequestGuardJevProvider, bool) {
+	id = strings.TrimSpace(id)
+	if id == "" {
+		return RequestGuardJevProvider{}, false
+	}
+	for _, p := range GetRequestGuardJevProviders() {
+		if p.ID == id {
+			ep := NormalizeJevEndpoint(p.BaseURL)
+			if strings.TrimSpace(p.BaseURL) == "" && strings.TrimSpace(cfg.SecondStageEndpoint) != "" {
+				ep = NormalizeJevEndpoint(cfg.SecondStageEndpoint)
+			}
+			mdl := strings.TrimSpace(p.Model)
+			if mdl == "" {
+				mdl = strings.TrimSpace(cfg.SecondStageModel)
+			}
+			if mdl == "" {
+				mdl = DefaultJevModel
+			}
+			p.BaseURL = ep
+			p.Model = mdl
+			return p, true
+		}
+	}
+	return RequestGuardJevProvider{}, false
+}
+
+func SetRequestGuardJevApiKey(key string) {
+	requestGuardJevKeyMu.Lock()
+	requestGuardJevKeyVal = strings.TrimSpace(key)
+	requestGuardJevKeyMu.Unlock()
+}
+
+// GetRequestGuardJevApiKey 优先返回 options 表中热更新的单键，未设置时回落环境变量 JEV_API_KEY。
+func GetRequestGuardJevApiKey() string {
+	requestGuardJevKeyMu.RLock()
+	val := requestGuardJevKeyVal
+	requestGuardJevKeyMu.RUnlock()
+	if val != "" {
+		return val
+	}
+	return strings.TrimSpace(os.Getenv("JEV_API_KEY"))
+}
+
+func RequestGuardJevApiKeySource() string {
+	requestGuardJevKeyMu.RLock()
+	providers := requestGuardJevProviders
+	val := requestGuardJevKeyVal
+	requestGuardJevKeyMu.RUnlock()
+	for _, p := range providers {
+		if p.Enabled && strings.TrimSpace(p.ApiKey) != "" {
+			return "providers"
+		}
+	}
+	if val != "" {
+		return "option"
+	}
+	if strings.TrimSpace(os.Getenv("JEV_API_KEY")) != "" {
+		return "env"
+	}
+	return ""
+}
+
+func HasRequestGuardJevApiKey() bool {
+	requestGuardJevKeyMu.RLock()
+	providers := requestGuardJevProviders
+	requestGuardJevKeyMu.RUnlock()
+	for _, p := range providers {
+		if p.Enabled && strings.TrimSpace(p.ApiKey) != "" {
+			return true
+		}
+	}
+	return GetRequestGuardJevApiKey() != ""
+}
+
+func MaskRequestGuardJevApiKey() string {
+	requestGuardJevKeyMu.RLock()
+	providers := requestGuardJevProviders
+	requestGuardJevKeyMu.RUnlock()
+	for _, p := range providers {
+		if p.Enabled && strings.TrimSpace(p.ApiKey) != "" {
+			return MaskSecretKey(p.ApiKey)
+		}
+	}
+	return MaskSecretKey(GetRequestGuardJevApiKey())
+}
 
 func init() {
 	compiled, err := CompileRequestGuardConfig(DefaultRequestGuardConfig())
@@ -216,8 +566,28 @@ func DefaultRequestGuardConfig() RequestGuardConfig {
 		Empty502FingerprintWindowSeconds:  300,
 		Empty502FingerprintBlockThreshold: 1,
 
-		SourcePolicies:     []RequestGuardSourcePolicy{},
-		SecondStageEnabled: false,
+		SourcePolicies:                       []RequestGuardSourcePolicy{},
+		SecondStageEnabled:                   false,
+		SecondStageMode:                      SecondStageModeShadowAsync,
+		SecondStageEndpoint:                  DefaultJevEndpoint,
+		SecondStageModel:                     DefaultJevModel,
+		SecondStageTimeoutMs:                 2000,
+		SecondStageCacheTTLSeconds:           600,
+		SecondStageSampleRate:                1.0,
+		SecondStageAlwaysReviewRecent502:     true,
+		SecondStageTriggerTags:               []string{},
+		SecondStageMinExcerptChars:           0,
+		SecondStageThresholdJailbreak:        0.85,
+		SecondStageThresholdExplicitNSFW:     0.85,
+		SecondStageThresholdHighRiskAbuse:    0.80,
+		SecondStageThresholdBulkDistillation: 0.85,
+		SecondStageBlockOnRiskLevelBlock:     false,
+		SecondStageRiskLevelBlockConfidence:  0.85,
+		SecondStageCircuitFailThreshold:      5,
+		SecondStageCircuitOpenSeconds:        30,
+		SecondStageFailClosedGroups:          []string{},
+		SecondStageFailClosedTokenIDs:        []int{},
+		SecondStageFailClosedUserIDs:         []int{},
 	}
 }
 
@@ -318,21 +688,77 @@ func CompileRequestGuardConfig(cfg RequestGuardConfig) (*CompiledRequestGuardCon
 		return nil, fmt.Errorf("empty_502_fingerprint_block_threshold must be >= 0")
 	}
 
+	cfg.SecondStageMode = strings.ToLower(strings.TrimSpace(cfg.SecondStageMode))
+	if cfg.SecondStageMode == "" {
+		cfg.SecondStageMode = SecondStageModeShadowAsync
+	}
+	switch cfg.SecondStageMode {
+	case SecondStageModeOff, SecondStageModeShadowAsync, SecondStageModeShadowSync, SecondStageModeEnforce:
+	default:
+		return nil, fmt.Errorf("invalid second_stage_mode %q: must be off, shadow_async, shadow_sync or enforce", cfg.SecondStageMode)
+	}
+	cfg.SecondStageEndpoint = strings.TrimSpace(cfg.SecondStageEndpoint)
+	if cfg.SecondStageEndpoint == "" {
+		cfg.SecondStageEndpoint = DefaultJevEndpoint
+	}
+	if !strings.HasPrefix(cfg.SecondStageEndpoint, "https://") && !strings.HasPrefix(cfg.SecondStageEndpoint, "http://") {
+		return nil, fmt.Errorf("second_stage_endpoint must start with https:// or http://")
+	}
+	cfg.SecondStageModel = strings.TrimSpace(cfg.SecondStageModel)
+	if cfg.SecondStageModel == "" {
+		cfg.SecondStageModel = DefaultJevModel
+	}
+	if cfg.SecondStageTimeoutMs < 100 || cfg.SecondStageTimeoutMs > 15000 {
+		return nil, fmt.Errorf("second_stage_timeout_ms must be in [100, 15000]")
+	}
+	if cfg.SecondStageCacheTTLSeconds < 0 || cfg.SecondStageCacheTTLSeconds > 86400 {
+		return nil, fmt.Errorf("second_stage_cache_ttl_seconds must be in [0, 86400]")
+	}
+	if cfg.SecondStageSampleRate < 0 || cfg.SecondStageSampleRate > 1 {
+		return nil, fmt.Errorf("second_stage_sample_rate must be in [0, 1]")
+	}
+	if cfg.SecondStageMinExcerptChars < 0 {
+		return nil, fmt.Errorf("second_stage_min_excerpt_chars must be >= 0")
+	}
+	for name, val := range map[string]float64{
+		"second_stage_threshold_jailbreak":         cfg.SecondStageThresholdJailbreak,
+		"second_stage_threshold_explicit_nsfw":     cfg.SecondStageThresholdExplicitNSFW,
+		"second_stage_threshold_high_risk_abuse":   cfg.SecondStageThresholdHighRiskAbuse,
+		"second_stage_threshold_bulk_distillation": cfg.SecondStageThresholdBulkDistillation,
+	} {
+		if val != 0 && (val < 0.05 || val > 1.0) {
+			return nil, fmt.Errorf("%s must be 0 (disabled) or in [0.05, 1.0]", name)
+		}
+	}
+	if cfg.SecondStageRiskLevelBlockConfidence < 0.05 || cfg.SecondStageRiskLevelBlockConfidence > 1.0 {
+		return nil, fmt.Errorf("second_stage_risk_level_block_confidence must be in [0.05, 1.0]")
+	}
+	if cfg.SecondStageCircuitFailThreshold < 1 || cfg.SecondStageCircuitFailThreshold > 100 {
+		return nil, fmt.Errorf("second_stage_circuit_fail_threshold must be in [1, 100]")
+	}
+	if cfg.SecondStageCircuitOpenSeconds < 5 || cfg.SecondStageCircuitOpenSeconds > 3600 {
+		return nil, fmt.Errorf("second_stage_circuit_open_seconds must be in [5, 3600]")
+	}
+
 	compiled := &CompiledRequestGuardConfig{
-		ExemptUsers:           normalizeIDSet(cfg.ExemptUserIDs),
-		ExemptTokens:          normalizeIDSet(cfg.ExemptTokenIDs),
-		BlacklistUsers:        normalizeIDSet(cfg.BlacklistUserIDs),
-		BlacklistTokens:       normalizeIDSet(cfg.BlacklistTokenIDs),
-		BlacklistUAs:          normalizeLowerSlice(cfg.BlacklistUserAgents),
-		BlacklistHashes:       normalizeHexPrefixSlice(cfg.BlacklistContentHashes),
-		BlacklistKeywords:     normalizeLowerSlice(cfg.BlacklistKeywords),
-		WhitelistBetaKeywords: normalizeLowerSlice(cfg.WhitelistAnthropicBetaKeywords),
-		WhitelistUAPrefixes:   normalizeLowerSlice(cfg.WhitelistUserAgentPrefixes),
-		WhitelistSysPrefixes:  normalizeLowerSlice(cfg.WhitelistSystemPrefixes),
-		SoftKeywords:          normalizeLowerSlice(cfg.SoftKeywords),
-		SuspectUAs:            normalizeLowerSlice(cfg.SuspectUserAgents),
-		HighRiskGroupSet:      normalizeLowerSet(cfg.HighRiskGroups),
-		Empty502Keywords:      normalizeLowerSlice(cfg.Empty502Keywords),
+		ExemptUsers:                   normalizeIDSet(cfg.ExemptUserIDs),
+		ExemptTokens:                  normalizeIDSet(cfg.ExemptTokenIDs),
+		BlacklistUsers:                normalizeIDSet(cfg.BlacklistUserIDs),
+		BlacklistTokens:               normalizeIDSet(cfg.BlacklistTokenIDs),
+		BlacklistUAs:                  normalizeLowerSlice(cfg.BlacklistUserAgents),
+		BlacklistHashes:               normalizeHexPrefixSlice(cfg.BlacklistContentHashes),
+		BlacklistKeywords:             normalizeLowerSlice(cfg.BlacklistKeywords),
+		WhitelistBetaKeywords:         normalizeLowerSlice(cfg.WhitelistAnthropicBetaKeywords),
+		WhitelistUAPrefixes:           normalizeLowerSlice(cfg.WhitelistUserAgentPrefixes),
+		WhitelistSysPrefixes:          normalizeLowerSlice(cfg.WhitelistSystemPrefixes),
+		SoftKeywords:                  normalizeLowerSlice(cfg.SoftKeywords),
+		SuspectUAs:                    normalizeLowerSlice(cfg.SuspectUserAgents),
+		HighRiskGroupSet:              normalizeLowerSet(cfg.HighRiskGroups),
+		Empty502Keywords:              normalizeLowerSlice(cfg.Empty502Keywords),
+		SecondStageTriggerTagSet:      normalizeLowerSet(cfg.SecondStageTriggerTags),
+		SecondStageFailClosedGroupSet: normalizeLowerSet(cfg.SecondStageFailClosedGroups),
+		SecondStageFailClosedTokenSet: normalizeIDSet(cfg.SecondStageFailClosedTokenIDs),
+		SecondStageFailClosedUserSet:  normalizeIDSet(cfg.SecondStageFailClosedUserIDs),
 	}
 
 	if len(cfg.BlacklistRegexes) > 64 {

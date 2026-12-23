@@ -394,6 +394,10 @@ func SetApiRouter(router *gin.Engine) {
 		{
 			requestGuardRoute.GET("/config", controller.GetRequestGuardConfig)
 			requestGuardRoute.PUT("/config", middleware.RootAuth(), controller.UpdateRequestGuardConfig)
+			requestGuardRoute.GET("/overview", controller.GetRequestGuardOverview)
+			requestGuardRoute.GET("/events", controller.GetRequestGuardEvents)
+			requestGuardRoute.POST("/jev/test", controller.TestRequestGuardJev)
+			requestGuardRoute.POST("/quick_action", middleware.RootAuth(), controller.QuickActionRequestGuard)
 		}
 
 		invitationRoute := apiRouter.Group("/invitation")

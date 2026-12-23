@@ -139,6 +139,9 @@ func main() {
 	// 渠道日用量清理任务（保留 30 天，仅主节点执行）
 	model.StartChannelDataCleanupTask()
 
+	// 请求风控事件明细清理任务（保留 30 天，仅主节点执行）
+	model.StartRequestGuardEventCleanupTask()
+
 	// 级联熔断渠道探活恢复循环（总开关关闭时空转，不产生任何上游请求）
 	go controller.StartCascadeHealthProbeLoop()
 
@@ -149,6 +152,9 @@ func main() {
 		}
 		go controller.AutomaticallyUpdateChannels(frequency)
 	}
+
+	// 注册请求风控二阶段审核器（TypeSafe AI Jev，受 RequestGuardConfig.second_stage_enabled 控制）
+	service.RegisterSecondStageReviewer(service.NewJevSecondStageReviewer())
 
 	// Codex credential auto-refresh check every 10 minutes, refresh when expires within 1 day
 	service.StartCodexCredentialAutoRefreshTask()

@@ -42,6 +42,7 @@ func TestRequestGuardConfigAPIValidatesAuditsAndBlocksGenericOption(t *testing.T
 		common.OptionMapRWMutex.Lock()
 		common.OptionMap = previousOptions
 		common.OptionMapRWMutex.Unlock()
+		operation_setting.SetRequestGuardJevApiKey("")
 		_, _ = operation_setting.SetRequestGuardConfig(operation_setting.DefaultRequestGuardConfig())
 	})
 
@@ -106,4 +107,62 @@ func TestRequestGuardConfigAPIValidatesAuditsAndBlocksGenericOption(t *testing.T
 	require.Equal(t, http.StatusOK, wGet.Code)
 	assert.Contains(t, wGet.Body.String(), `"poison-template"`)
 	assert.Contains(t, wGet.Body.String(), `"can_edit":false`)
+
+	// 6. 二审配置校验：非法 second_stage_mode 或越界阈值整体拒绝
+	badMode := performRequestGuardConfigUpdate(t, `{"second_stage_enabled":true,"second_stage_mode":"invalid_mode"}`)
+	assert.Equal(t, false, badMode["success"])
+	assert.Contains(t, badMode["message"], "second_stage_mode")
+
+	badThresh := performRequestGuardConfigUpdate(t, `{"second_stage_threshold_jailbreak":1.5}`)
+	assert.Equal(t, false, badThresh["success"])
+	assert.Contains(t, badThresh["message"], "second_stage_threshold_jailbreak")
+
+	// 7. 写入 jev_api_key：落入独立敏感 Option 键，不进 RequestGuardConfig JSON，GET 只返回脱敏状态且 GET /api/option/ 隐藏
+	const secretKey = "tsai_live_secret_1234567890"
+	savedKey := performRequestGuardConfigUpdate(t, `{
+		"second_stage_enabled": true,
+		"second_stage_mode": "shadow_async",
+		"second_stage_threshold_jailbreak": 0.88,
+		"jev_api_key": "`+secretKey+`"
+	}`)
+	require.Equal(t, true, savedKey["success"], savedKey["message"])
+	assert.Equal(t, secretKey, operation_setting.GetRequestGuardJevApiKey())
+
+	require.NoError(t, db.Where(&model.Option{Key: operation_setting.RequestGuardOptionKey}).First(&stored).Error)
+	assert.NotContains(t, stored.Value, secretKey, "Jev API key must never be serialized into RequestGuardConfig")
+
+	var storedKey model.Option
+	require.NoError(t, db.Where(&model.Option{Key: operation_setting.RequestGuardJevApiKeyOptionKey}).First(&storedKey).Error)
+	assert.Equal(t, secretKey, storedKey.Value)
+
+	// GET /api/request_guard/config 只返回脱敏掩码
+	wGetKey := httptest.NewRecorder()
+	cGetKey, _ := gin.CreateTestContext(wGetKey)
+	cGetKey.Request = httptest.NewRequest(http.MethodGet, "/api/request_guard/config", nil)
+	cGetKey.Set("role", common.RoleAdminUser)
+	GetRequestGuardConfig(cGetKey)
+	assert.Contains(t, wGetKey.Body.String(), `"jev_api_key_configured":true`)
+	assert.Contains(t, wGetKey.Body.String(), `"jev_api_key_masked":"tsai...7890"`)
+	assert.NotContains(t, wGetKey.Body.String(), secretKey)
+
+	// GET /api/option/ 自动隐藏 RequestGuardJevApiKey
+	wAllOpt := httptest.NewRecorder()
+	cAllOpt, _ := gin.CreateTestContext(wAllOpt)
+	cAllOpt.Request = httptest.NewRequest(http.MethodGet, "/api/option/", nil)
+	GetOptions(cAllOpt)
+	assert.NotContains(t, wAllOpt.Body.String(), operation_setting.RequestGuardJevApiKeyOptionKey)
+	assert.NotContains(t, wAllOpt.Body.String(), secretKey)
+
+	// PUT /api/option/ 禁止覆盖 RequestGuardJevApiKey
+	wOptKey := httptest.NewRecorder()
+	cOptKey, _ := gin.CreateTestContext(wOptKey)
+	cOptKey.Request = httptest.NewRequest(http.MethodPut, "/api/option/", strings.NewReader(`{"key":"RequestGuardJevApiKey","value":"hijack"}`))
+	UpdateOption(cOptKey)
+	assert.Contains(t, wOptKey.Body.String(), `"success":false`)
+	assert.Equal(t, secretKey, operation_setting.GetRequestGuardJevApiKey())
+
+	// 后续 PUT /api/request_guard/config 不传 jev_api_key 时保留原密钥
+	updatedOther := performRequestGuardConfigUpdate(t, `{"second_stage_enabled":true,"second_stage_mode":"enforce"}`)
+	require.Equal(t, true, updatedOther["success"], updatedOther["message"])
+	assert.Equal(t, secretKey, operation_setting.GetRequestGuardJevApiKey())
 }

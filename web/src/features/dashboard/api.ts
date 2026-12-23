@@ -27,6 +27,14 @@ import type {
   MonitorOverviewData,
   MonitorProfileData,
   QuotaDataItem,
+  RequestGuardConfigData,
+  RequestGuardConfigUpdatePayload,
+  RequestGuardEventPage,
+  RequestGuardEventQuery,
+  RequestGuardJevTestResponse,
+  RequestGuardOverviewData,
+  RequestGuardQuickActionPayload,
+  RequestGuardTimeRange,
   UptimeGroupResult,
 } from './types'
 
@@ -157,5 +165,86 @@ export async function handleUsageMonitorEvent(
     `/api/usage_anomaly/events/${id}`,
     body
   )
+  return res.data
+}
+
+// ----------------------------------------------------------------------------
+// Request Guard (Stage 1 + Stage 2 Jev, admin read / root write)
+// ----------------------------------------------------------------------------
+
+export async function getRequestGuardConfig() {
+  const res = await api.get<UsageMonitorResponse<RequestGuardConfigData>>(
+    '/api/request_guard/config'
+  )
+  return res.data
+}
+
+export async function updateRequestGuardConfig(
+  body: RequestGuardConfigUpdatePayload
+) {
+  const res = await api.put<UsageMonitorResponse<RequestGuardConfigData>>(
+    '/api/request_guard/config',
+    body
+  )
+  return res.data
+}
+
+export async function getRequestGuardOverview(range: RequestGuardTimeRange) {
+  const res = await api.get<UsageMonitorResponse<RequestGuardOverviewData>>(
+    '/api/request_guard/overview',
+    { params: { range } }
+  )
+  return res.data
+}
+
+export async function getRequestGuardEvents(query: RequestGuardEventQuery) {
+  const res = await api.get<UsageMonitorResponse<RequestGuardEventPage>>(
+    '/api/request_guard/events',
+    {
+      params: {
+        range: query.range,
+        decision: query.decision || undefined,
+        risk_tag: query.risk_tag || undefined,
+        score_dim: query.score_dim || undefined,
+        min_score:
+          query.min_score && query.min_score > 0 ? query.min_score : undefined,
+        user_id: query.user_id || undefined,
+        username: query.username || undefined,
+        token_id: query.token_id || undefined,
+        group: query.group || undefined,
+        model: query.model || undefined,
+        content_hash: query.content_hash || undefined,
+        p: query.p,
+        page_size: query.page_size,
+      },
+    }
+  )
+  return res.data
+}
+
+export async function testRequestGuardJev(body?: {
+  provider_id?: string
+  jev_api_key?: string
+  base_url?: string
+  endpoint?: string
+  model?: string
+  timeout_ms?: number
+}) {
+  const res = await api.post<UsageMonitorResponse<RequestGuardJevTestResponse>>(
+    '/api/request_guard/jev/test',
+    body ?? {}
+  )
+  return res.data
+}
+
+export async function quickActionRequestGuard(
+  body: RequestGuardQuickActionPayload
+) {
+  const res = await api.post<
+    UsageMonitorResponse<{
+      config: RequestGuardConfigData['config']
+      already_exists: boolean
+    }>
+  >('/api/request_guard/quick_action', body)
   return res.data
 }

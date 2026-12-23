@@ -113,6 +113,12 @@ const LazyUsageMonitor = lazy(() =>
   }))
 )
 
+const LazyRequestGuard = lazy(() =>
+  import('./components/guard/request-guard').then((m) => ({
+    default: m.RequestGuard,
+  }))
+)
+
 const LazyFlowCharts = lazy(() =>
   import('./components/flow/flow-charts').then((m) => ({
     default: m.FlowCharts,
@@ -198,6 +204,9 @@ const SECTION_META: Record<DashboardSectionId, { titleKey: string }> = {
   monitor: {
     titleKey: 'Usage Monitor',
   },
+  guard: {
+    titleKey: 'Request Guard',
+  },
 }
 
 export function Dashboard() {
@@ -259,7 +268,10 @@ export function Dashboard() {
       DASHBOARD_SECTION_IDS.filter(
         (section) =>
           section !== 'overview' &&
-          (isAdmin || (section !== 'users' && section !== 'monitor'))
+          (isAdmin ||
+            (section !== 'users' &&
+              section !== 'monitor' &&
+              section !== 'guard'))
       ),
     [isAdmin]
   )
@@ -415,6 +427,13 @@ export function Dashboard() {
             <FadeIn>
               <Suspense fallback={<ModelChartsFallback />}>
                 <LazyUsageMonitor />
+              </Suspense>
+            </FadeIn>
+          )}
+          {activeSection === 'guard' && isAdmin && (
+            <FadeIn>
+              <Suspense fallback={<ModelChartsFallback />}>
+                <LazyRequestGuard />
               </Suspense>
             </FadeIn>
           )}

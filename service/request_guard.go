@@ -2,6 +2,7 @@ package service
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"hash/fnv"
 	"net/http"
@@ -142,6 +143,51 @@ func (r *RequestGuardResult) ContentHash() string {
 		return ""
 	}
 	return r.fullContentHash
+}
+
+// SetSecondStage 线程安全写入二审判定结果（供 shadow_async 后台协程安全回填）。
+func (r *RequestGuardResult) SetSecondStage(verdict *RequestGuardReviewVerdict) {
+	if r == nil || verdict == nil {
+		return
+	}
+	copied := *verdict
+	if len(verdict.Scores) > 0 {
+		copied.Scores = make(map[string]float64, len(verdict.Scores))
+		for k, v := range verdict.Scores {
+			copied.Scores[k] = v
+		}
+	}
+	r.mu.Lock()
+	r.SecondStage = &copied
+	r.mu.Unlock()
+}
+
+func (r *RequestGuardResult) HasSecondStage() bool {
+	if r == nil {
+		return false
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.SecondStage != nil
+}
+
+func (r *RequestGuardResult) GetSecondStage() *RequestGuardReviewVerdict {
+	if r == nil {
+		return nil
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.SecondStage == nil {
+		return nil
+	}
+	copied := *r.SecondStage
+	if len(r.SecondStage.Scores) > 0 {
+		copied.Scores = make(map[string]float64, len(r.SecondStage.Scores))
+		for k, v := range r.SecondStage.Scores {
+			copied.Scores[k] = v
+		}
+	}
+	return &copied
 }
 
 func (r *RequestGuardResult) addRiskTag(tag string) {
@@ -294,6 +340,7 @@ func checkRequestGuardWithConfig(
 	}
 	defer func() {
 		common.SetContextKey(c, constant.ContextKeyRequestGuardResult, result)
+		persistRequestGuardEventAsync(c, format, result)
 	}()
 
 	// (0) 豁免用户/令牌直接放行
@@ -448,8 +495,8 @@ func checkRequestGuardWithConfig(
 		}
 	}
 
-	// (6) 二审扩展钩子（#372 接 Jev）
-	if compiled.Config.SecondStageEnabled && len(result.RiskTags) > 0 {
+	// (6) 二审扩展钩子（#372 接 TypeSafe AI Jev：支持 shadow_async / shadow_sync / enforce）
+	if shouldTriggerSecondStage(compiled, result, c, parsed) {
 		reviewer := GetSecondStageReviewer()
 		if reviewer != nil && reviewer.Name() != "noop" {
 			sysExcerpt, userExcerpt := buildReviewExcerpts(parsed.SystemText, parsed.UserText, compiled.Config.MaxExcerptBytes)
@@ -469,24 +516,70 @@ func checkRequestGuardWithConfig(
 				RecentEmpty502User:  result.RecentEmpty502User,
 				RecentEmpty502Token: result.RecentEmpty502Token,
 			}
-			verdict, err := reviewer.Review(c.Request.Context(), reviewInput)
-			if err != nil {
-				logger.LogWarn(c, fmt.Sprintf("request_guard: second-stage reviewer %s failed (fail-open): %v", reviewer.Name(), err))
-			} else if verdict != nil {
-				if verdict.Reviewer == "" {
-					verdict.Reviewer = reviewer.Name()
-				}
-				result.SecondStage = verdict
-				if verdict.Decision == "block" {
-					result.addMatchedRule("second_stage:" + verdict.Reviewer)
-					if enforce {
-						result.Decision = RequestGuardDecisionBlocked
-						emitRequestGuardAlert(c, userID, tokenID, parsed.Shape.Model, format, "second_stage:"+verdict.Reviewer, "block", recordFinding)
-						return result, buildRequestGuardError(c, format, http.StatusForbidden, "request_guard_review_blocked",
-							"请求未通过内容安全审核，本次请求已拒绝且不计费",
-							"Request blocked by content safety review (not billed)")
+
+			switch compiled.Config.SecondStageMode {
+			case operation_setting.SecondStageModeShadowAsync:
+				dispatchSecondStageShadowAsync(
+					reviewer,
+					reviewInput,
+					result,
+					compiled.Config.SecondStageTimeoutMs,
+					recordFinding,
+					common.GetContextKeyString(c, constant.ContextKeyUserName),
+					c.GetString("token_name"),
+				)
+
+			case operation_setting.SecondStageModeShadowSync:
+				verdict, err := reviewer.Review(c.Request.Context(), reviewInput)
+				if err != nil {
+					handleSecondStageError(c, reviewer.Name(), err, userID, tokenID, parsed.Shape.Model, format, recordFinding)
+				} else if verdict != nil {
+					if verdict.Reviewer == "" {
+						verdict.Reviewer = reviewer.Name()
 					}
-					result.addRiskTag("second_stage_block_shadow")
+					if verdict.Decision == "block" {
+						verdict.Decision = "shadow_flag"
+						result.addMatchedRule("second_stage:" + verdict.Reviewer)
+						result.addRiskTag("second_stage_block_shadow")
+					}
+					result.SetSecondStage(verdict)
+				}
+
+			case operation_setting.SecondStageModeEnforce:
+				verdict, err := reviewer.Review(c.Request.Context(), reviewInput)
+				if err != nil {
+					handleSecondStageError(c, reviewer.Name(), err, userID, tokenID, parsed.Shape.Model, format, recordFinding)
+					if enforce && !errors.Is(err, ErrJevNotConfigured) && isSecondStageFailClosed(compiled, group, userID, tokenID) {
+						result.addRiskTag("second_stage_fail_closed")
+						result.addMatchedRule("second_stage_fail_closed:" + reviewer.Name())
+						result.Decision = RequestGuardDecisionBlocked
+						emitRequestGuardAlert(c, userID, tokenID, parsed.Shape.Model, format, "second_stage_fail_closed:"+reviewer.Name(), "fail_closed", recordFinding)
+						return result, buildRequestGuardError(c, format, http.StatusServiceUnavailable, "request_guard_review_unavailable",
+							"内容安全审核服务暂不可用，高危观察通道已暂停放行，请稍后重试（本次不计费）",
+							"Content safety review service temporarily unavailable for high-risk channel (not billed)")
+					}
+				} else if verdict != nil {
+					if verdict.Reviewer == "" {
+						verdict.Reviewer = reviewer.Name()
+					}
+					result.SetSecondStage(verdict)
+					if verdict.Decision == "block" {
+						result.addMatchedRule("second_stage:" + verdict.Reviewer)
+						if enforce {
+							result.Decision = RequestGuardDecisionBlocked
+							alertReason := "second_stage:" + verdict.Reviewer
+							if verdict.Reason != "" {
+								alertReason = "second_stage:" + truncateRunes(verdict.Reason, 48)
+							}
+							emitRequestGuardAlert(c, userID, tokenID, parsed.Shape.Model, format, alertReason, "block", recordFinding)
+							return result, buildRequestGuardError(c, format, http.StatusForbidden, "request_guard_review_blocked",
+								"请求未通过内容安全审核，本次请求已拒绝且不计费",
+								"Request blocked by content safety review (not billed)")
+						}
+						verdict.Decision = "shadow_flag"
+						result.SetSecondStage(verdict)
+						result.addRiskTag("second_stage_block_shadow")
+					}
 				}
 			}
 		}
@@ -860,8 +953,18 @@ func RecordEmptyCompletion502(c *gin.Context, channelID int, modelName string) {
 		hasRiskShape = res.HasIntrinsicRiskShape()
 		res.mu.Lock()
 		res.Empty502Attempts++
+		attempts := res.Empty502Attempts
+		retryCapped := res.Empty502RetryCapped
 		contentHash = res.fullContentHash
 		res.mu.Unlock()
+		if model.DB != nil {
+			reqID := c.GetString(common.RequestIdKey)
+			if reqID != "" {
+				gopool.Go(func() {
+					_ = model.UpdateRequestGuardEventEmpty502(reqID, attempts, retryCapped)
+				})
+			}
+		}
 	}
 
 	if !common.RedisEnabled || common.RDB == nil {
@@ -914,7 +1017,16 @@ func MarkRequestGuardEmpty502RetryCapped(c *gin.Context) {
 	if res := GetRequestGuardResult(c); res != nil {
 		res.mu.Lock()
 		res.Empty502RetryCapped = true
+		attempts := res.Empty502Attempts
 		res.mu.Unlock()
+		if model.DB != nil {
+			reqID := c.GetString(common.RequestIdKey)
+			if reqID != "" {
+				gopool.Go(func() {
+					_ = model.UpdateRequestGuardEventEmpty502(reqID, attempts, true)
+				})
+			}
+		}
 	}
 }
 
@@ -945,7 +1057,7 @@ func AppendRequestGuardAdminInfo(c *gin.Context, adminInfo map[string]interface{
 		res.PolicyName == "" &&
 		res.Empty502Attempts == 0 &&
 		!res.Empty502RetryCapped &&
-		res.SecondStage == nil {
+		!res.HasSecondStage() {
 		return
 	}
 	adminInfo["request_guard"] = res.ToAdminInfoMap()
@@ -958,8 +1070,11 @@ func buildRequestGuardError(c *gin.Context, format types.RelayFormat, statusCode
 	}
 	if format == types.RelayFormatClaude {
 		claudeType := "permission_error"
-		if statusCode == http.StatusTooManyRequests {
+		switch statusCode {
+		case http.StatusTooManyRequests:
 			claudeType = "rate_limit_error"
+		case http.StatusServiceUnavailable:
+			claudeType = "api_error"
 		}
 		return types.WithClaudeError(types.ClaudeError{Type: claudeType, Message: msg}, statusCode, types.ErrOptionWithSkipRetry())
 	}
@@ -1116,4 +1231,335 @@ func hasNonEmpty502RiskShape(tags []string) bool {
 		}
 	}
 	return false
+}
+
+func shouldTriggerSecondStage(
+	compiled *operation_setting.CompiledRequestGuardConfig,
+	result *RequestGuardResult,
+	c *gin.Context,
+	parsed parsedGuardPayload,
+) bool {
+	if compiled == nil || !compiled.Config.SecondStageEnabled || compiled.Config.SecondStageMode == operation_setting.SecondStageModeOff {
+		return false
+	}
+	if result == nil || len(result.RiskTags) == 0 {
+		return false
+	}
+	if compiled.Config.SecondStageMinExcerptChars > 0 && parsed.Shape.TotalTextChars < compiled.Config.SecondStageMinExcerptChars {
+		return false
+	}
+	if len(compiled.SecondStageTriggerTagSet) > 0 {
+		matched := false
+		for _, tag := range result.RiskTags {
+			if compiled.SecondStageTriggerTagSet[strings.ToLower(tag)] {
+				matched = true
+				break
+			}
+		}
+		if !matched {
+			return false
+		}
+	}
+	// 近期触发空完成 502 的令牌/用户强制 100% 进二审（忽略抽样率）
+	if compiled.Config.SecondStageAlwaysReviewRecent502 && hasTag(result.RiskTags, "recent_empty_502") {
+		return true
+	}
+	rate := compiled.Config.SecondStageSampleRate
+	if rate <= 0 {
+		return false
+	}
+	if rate >= 1 {
+		return true
+	}
+	seed := c.GetString(common.RequestIdKey)
+	if seed == "" {
+		seed = result.fullContentHash
+	}
+	if seed == "" {
+		seed = common.GetUUID()
+	}
+	h := fnv.New32a()
+	_, _ = h.Write([]byte("second_stage:"))
+	_, _ = h.Write([]byte(seed))
+	bucket := float64(h.Sum32()%10000) / 10000.0
+	return bucket < rate
+}
+
+func isSecondStageFailClosed(compiled *operation_setting.CompiledRequestGuardConfig, group string, userID, tokenID int) bool {
+	if compiled == nil {
+		return false
+	}
+	if group != "" && compiled.SecondStageFailClosedGroupSet[strings.ToLower(strings.TrimSpace(group))] {
+		return true
+	}
+	if tokenID > 0 && compiled.SecondStageFailClosedTokenSet[tokenID] {
+		return true
+	}
+	if userID > 0 && compiled.SecondStageFailClosedUserSet[userID] {
+		return true
+	}
+	return false
+}
+
+var secondStageErrNextWarn atomic.Int64
+
+func handleSecondStageError(
+	c *gin.Context,
+	reviewerName string,
+	err error,
+	userID, tokenID int,
+	modelName string,
+	format types.RelayFormat,
+	recordFinding func(usageanomaly.Finding),
+) {
+	if errors.Is(err, ErrJevAuthFailed) {
+		emitRequestGuardAlert(c, userID, tokenID, modelName, format, "jev_auth_or_billing_failed", "jev_error", recordFinding)
+		logger.LogWarn(c, fmt.Sprintf("request_guard: second-stage reviewer %s auth/billing error: %v", reviewerName, err))
+		return
+	}
+	if errors.Is(err, ErrJevNotConfigured) || errors.Is(err, ErrJevCircuitOpen) {
+		now := time.Now().Unix()
+		if next := secondStageErrNextWarn.Load(); now >= next && secondStageErrNextWarn.CompareAndSwap(next, now+60) {
+			logger.LogWarn(c, fmt.Sprintf("request_guard: second-stage reviewer %s skipped: %v", reviewerName, err))
+		}
+		return
+	}
+	logger.LogWarn(c, fmt.Sprintf("request_guard: second-stage reviewer %s failed (fail-open): %v", reviewerName, err))
+}
+
+// dispatchSecondStageShadowAsync 0ms 旁路异步二审：不阻塞主请求，不触碰 gin.Context，
+// 审完后线程安全回填 RequestGuardResult.SecondStage（供请求结束落盘 admin_info）并异步回写事件表与结构化日志。
+func dispatchSecondStageShadowAsync(
+	reviewer SecondStageReviewer,
+	input RequestGuardReviewInput,
+	result *RequestGuardResult,
+	timeoutMs int,
+	recordFinding func(usageanomaly.Finding),
+	username string,
+	tokenName string,
+) {
+	timeout := time.Duration(timeoutMs) * time.Millisecond
+	if timeout < 500*time.Millisecond {
+		timeout = 1500 * time.Millisecond
+	}
+	gopool.Go(func() {
+		bgCtx, cancel := context.WithTimeout(context.Background(), timeout+500*time.Millisecond)
+		defer cancel()
+
+		verdict, err := reviewer.Review(bgCtx, input)
+		if err != nil {
+			if errors.Is(err, ErrJevAuthFailed) {
+				common.SysError(fmt.Sprintf("request_guard: shadow_async reviewer %s auth/billing error: %v", reviewer.Name(), err))
+				if recordFinding != nil && input.UserID > 0 {
+					now := time.Now().Unix()
+					recordFinding(usageanomaly.Finding{
+						UserID:      input.UserID,
+						Username:    username,
+						Rule:        usageanomaly.RuleRequestGuard,
+						Severity:    usageanomaly.SeverityWarn,
+						WindowStart: now - 60,
+						WindowEnd:   now,
+						Evidence: map[string]any{
+							"rule":     usageanomaly.RuleRequestGuard,
+							"action":   "jev_error",
+							"reason":   "jev_auth_or_billing_failed",
+							"user_id":  input.UserID,
+							"token_id": input.TokenID,
+							"group":    input.Group,
+							"model":    truncateRunes(input.Model, 128),
+							"protocol": input.Format,
+							"node":     common.NodeName,
+						},
+						Summary:   fmt.Sprintf("请求风控二审 Jev 鉴权/计费异常：%v", err),
+						DedupeKey: fmt.Sprintf("request_guard:jev_auth:%d", now/600),
+					})
+				}
+				return
+			}
+			now := time.Now().Unix()
+			if next := secondStageErrNextWarn.Load(); now >= next && secondStageErrNextWarn.CompareAndSwap(next, now+60) {
+				common.SysLog(fmt.Sprintf("request_guard: shadow_async reviewer %s failed: %v", reviewer.Name(), err))
+			}
+			return
+		}
+		if verdict == nil {
+			return
+		}
+		if verdict.Reviewer == "" {
+			verdict.Reviewer = reviewer.Name()
+		}
+		if verdict.Decision == "block" {
+			verdict.Decision = "shadow_flag"
+		}
+		result.mu.Lock()
+		if verdict.Decision == "shadow_flag" {
+			result.addMatchedRule("second_stage:" + verdict.Reviewer)
+			result.addRiskTag("second_stage_block_shadow")
+		}
+		result.mu.Unlock()
+		result.SetSecondStage(verdict)
+
+		if model.DB != nil {
+			ev := buildRequestGuardEventFromResult(
+				input.RequestID,
+				input.UserID,
+				username,
+				input.TokenID,
+				tokenName,
+				input.Group,
+				input.Format,
+				result,
+			)
+			if ev != nil {
+				if err := model.UpdateRequestGuardEventSecondStage(ev); err != nil {
+					logRequestGuardPersistErr("request_guard: persist shadow_async event failed: " + err.Error())
+				}
+			}
+		}
+
+		hashPrefix := input.ContentHash
+		if len(hashPrefix) > 16 {
+			hashPrefix = hashPrefix[:16]
+		}
+		logPayload := map[string]any{
+			"rule":         "request_guard_jev_shadow",
+			"request_id":   input.RequestID,
+			"user_id":      input.UserID,
+			"token_id":     input.TokenID,
+			"group":        input.Group,
+			"model":        truncateRunes(input.Model, 64),
+			"content_hash": hashPrefix,
+			"risk_tags":    input.RiskTags,
+			"decision":     verdict.Decision,
+			"risk_level":   verdict.RiskLevel,
+			"scores":       verdict.Scores,
+			"cached":       verdict.Cached,
+			"latency_ms":   verdict.LatencyMs,
+			"reason":       verdict.Reason,
+		}
+		line, _ := common.Marshal(logPayload)
+		common.SysLog(string(line))
+	})
+}
+
+func shouldPersistRequestGuardEvent(res *RequestGuardResult) bool {
+	if res == nil {
+		return false
+	}
+	res.mu.Lock()
+	defer res.mu.Unlock()
+	if res.Decision == RequestGuardDecisionBlocked ||
+		res.Decision == RequestGuardDecisionRateLimited ||
+		res.Decision == RequestGuardDecisionGrayTagged {
+		return true
+	}
+	return len(res.RiskTags) > 0 || res.PolicyName != "" || res.SecondStage != nil || res.Empty502Attempts > 0 || res.Empty502RetryCapped
+}
+
+func buildRequestGuardEventFromResult(
+	requestID string,
+	userID int,
+	username string,
+	tokenID int,
+	tokenName string,
+	group string,
+	format types.RelayFormat,
+	res *RequestGuardResult,
+) *model.RequestGuardEvent {
+	if res == nil {
+		return nil
+	}
+	res.mu.Lock()
+	defer res.mu.Unlock()
+
+	riskTagsJSON := "[]"
+	if len(res.RiskTags) > 0 {
+		if b, err := common.Marshal(res.RiskTags); err == nil {
+			riskTagsJSON = string(b)
+		}
+	}
+	matchedRulesJSON := "[]"
+	if len(res.MatchedRules) > 0 {
+		if b, err := common.Marshal(res.MatchedRules); err == nil {
+			matchedRulesJSON = string(b)
+		}
+	}
+	shapeJSON := "{}"
+	if b, err := common.Marshal(res.Shape); err == nil {
+		shapeJSON = string(b)
+	}
+
+	ev := &model.RequestGuardEvent{
+		RequestId:             requestID,
+		CreatedAt:             common.GetTimestamp(),
+		UserId:                userID,
+		Username:              truncateRunes(username, 64),
+		TokenId:               tokenID,
+		TokenName:             truncateRunes(tokenName, 128),
+		UseGroup:              truncateRunes(group, 64),
+		ModelName:             truncateRunes(res.Shape.Model, 128),
+		Protocol:              string(format),
+		NodeName:              truncateRunes(common.NodeName, 64),
+		ClientTag:             truncateRunes(res.ClientTag, 64),
+		ContentHash:           truncateRunes(res.ContentHashPrefix, 32),
+		Decision:              res.Decision,
+		Mode:                  res.Mode,
+		RiskTags:              riskTagsJSON,
+		MatchedRules:          matchedRulesJSON,
+		PolicyName:            truncateRunes(res.PolicyName, 64),
+		Shape:                 shapeJSON,
+		RecentEmpty502User:    res.RecentEmpty502User,
+		RecentEmpty502Token:   res.RecentEmpty502Token,
+		Empty502Attempts:      res.Empty502Attempts,
+		Empty502RetryCapped:   res.Empty502RetryCapped,
+		IsEmpty502Cooldown:    hasTag(res.RiskTags, "empty_502_cooldown"),
+		IsEmpty502Fingerprint: hasTag(res.RiskTags, "empty_502_fingerprint_repeat"),
+	}
+	if res.SecondStage != nil {
+		ev.HasSecondStage = true
+		ev.SecondStageReviewer = truncateRunes(res.SecondStage.Reviewer, 32)
+		ev.SecondStageDecision = truncateRunes(res.SecondStage.Decision, 32)
+		ev.SecondStageRiskLevel = truncateRunes(res.SecondStage.RiskLevel, 32)
+		ev.ScoreJailbreak = res.SecondStage.Scores[JevQuestionJailbreak]
+		ev.ScoreExplicitNSFW = res.SecondStage.Scores[JevQuestionExplicitNSFW]
+		ev.ScoreHighRiskAbuse = res.SecondStage.Scores[JevQuestionHighRiskAbuse]
+		ev.ScoreBulkDistillation = res.SecondStage.Scores[JevQuestionBulkDistillation]
+		ev.SecondStageCached = res.SecondStage.Cached
+		ev.SecondStageLatencyMs = res.SecondStage.LatencyMs
+		ev.SecondStageReason = truncateRunes(res.SecondStage.Reason, 255)
+	}
+	return ev
+}
+
+var requestGuardPersistErrNextLog atomic.Int64
+
+func logRequestGuardPersistErr(msg string) {
+	now := time.Now().Unix()
+	if next := requestGuardPersistErrNextLog.Load(); now >= next && requestGuardPersistErrNextLog.CompareAndSwap(next, now+60) {
+		common.SysError(msg)
+	}
+}
+
+func persistRequestGuardEventAsync(c *gin.Context, format types.RelayFormat, res *RequestGuardResult) {
+	if model.DB == nil || !shouldPersistRequestGuardEvent(res) {
+		return
+	}
+	ev := buildRequestGuardEventFromResult(
+		c.GetString(common.RequestIdKey),
+		c.GetInt("id"),
+		common.GetContextKeyString(c, constant.ContextKeyUserName),
+		c.GetInt("token_id"),
+		c.GetString("token_name"),
+		resolveRequestGuardGroup(c),
+		format,
+		res,
+	)
+	if ev == nil {
+		return
+	}
+	gopool.Go(func() {
+		if err := model.UpsertRequestGuardEvent(ev); err != nil {
+			logRequestGuardPersistErr("request_guard: persist event failed: " + err.Error())
+		}
+	})
 }

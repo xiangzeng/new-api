@@ -311,3 +311,41 @@ func trimUTF8Suffix(s string, maxBytes int) string {
 	}
 	return s[start:]
 }
+
+// BuildRequestGuardReviewInputFromBody 供离线回放工具（cmd/jev-replay）直接复用生产解析、
+// 归一化内容哈希与首尾裁剪逻辑，保证离线校准与线上请求载荷完全同构。
+func BuildRequestGuardReviewInputFromBody(format types.RelayFormat, body []byte, maxExcerptBytes int) (RequestGuardReviewInput, bool) {
+	parsed := parseRequestGuardPayload(format, body)
+	if !parsed.Shape.Parsed {
+		return RequestGuardReviewInput{}, false
+	}
+	sysExcerpt, userExcerpt := buildReviewExcerpts(parsed.SystemText, parsed.UserText, maxExcerptBytes)
+	return RequestGuardReviewInput{
+		Model:         parsed.Shape.Model,
+		Format:        format,
+		ContentHash:   parsed.ContentHash,
+		SystemExcerpt: sysExcerpt,
+		UserExcerpt:   userExcerpt,
+		Shape:         parsed.Shape,
+	}, true
+}
+
+// BuildRequestGuardReviewInputFromTexts 供非标准请求体（如 Kiro-RS conversationState dump）
+// 复用生产归一化哈希、字数估算与首尾裁剪逻辑。
+func BuildRequestGuardReviewInputFromTexts(model string, stream bool, sysText, userText string, shape RequestGuardShape, maxExcerptBytes int) RequestGuardReviewInput {
+	shape.Parsed = true
+	if shape.Model == "" {
+		shape.Model = strings.TrimSpace(model)
+	}
+	shape.Stream = stream
+	shape.TotalTextChars, shape.EstimatedInputTokens = estimateGuardTextStats(sysText, userText)
+	sysExcerpt, userExcerpt := buildReviewExcerpts(sysText, userText, maxExcerptBytes)
+	return RequestGuardReviewInput{
+		Model:         shape.Model,
+		Format:        types.RelayFormatClaude,
+		ContentHash:   computeGuardContentHash(shape.Model, shape.Stream, sysText, userText),
+		SystemExcerpt: sysExcerpt,
+		UserExcerpt:   userExcerpt,
+		Shape:         shape,
+	}
+}
