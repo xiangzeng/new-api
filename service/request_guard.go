@@ -579,6 +579,37 @@ func checkRequestGuardWithConfig(
 		result.Decision = RequestGuardDecisionGrayTagged
 	}
 
+	// (4.5) 高频二审违规令牌短期冷却阶梯检查（进入来源策略、二审与上游槽位前拦截）
+	if compiled.Config.SecondStageViolationCooldownEnabled && userID > 0 &&
+		isSecondStageViolationCooldownActive(c, compiled.Config, userID, tokenID) {
+		applyCooldown := !compiled.Config.SecondStageViolationCooldownRiskOnly || hasNonEmpty502RiskShape(result.RiskTags)
+		if applyCooldown {
+			result.addRiskTag("second_stage_violation_cooldown")
+			result.addMatchedRule("second_stage_violation_cooldown")
+			if enforce {
+				result.Decision = RequestGuardDecisionRateLimited
+				SaveRequestGuardEvidence(RequestGuardEvidenceCaptureInput{
+					RequestID:     c.GetString(common.RequestIdKey),
+					ContentHash:   parsed.ContentHash,
+					SystemText:    parsed.SystemText,
+					UserText:      parsed.UserText,
+					Decision:      result.Decision,
+					CaptureReason: EvidenceReasonSecondStageCooldown,
+					Model:         parsed.Shape.Model,
+					UserID:        userID,
+					TokenID:       tokenID,
+					Group:         group,
+				}, compiled.Config)
+				emitRequestGuardAlert(c, userID, tokenID, parsed.Shape.Model, format, "second_stage_violation_cooldown", "cooldown", recordFinding)
+				return result, buildRequestGuardError(c, format, http.StatusTooManyRequests, "request_guard_violation_cooldown",
+					"当前令牌近期多次触发内容安全拦截，高危形态请求已临时冷却限流，请稍后重试（本次不计费）",
+					"High-risk requests temporarily cooled down due to repeated content safety blocks (not billed)")
+			}
+			result.Decision = RequestGuardDecisionGrayTagged
+			result.addRiskTag("second_stage_violation_cooldown_shadow")
+		}
+	}
+
 	// (5) 高危来源 / 分组策略引擎
 	if policy := matchSourcePolicy(compiled.CompiledPolicies, group, userID, tokenID, uaLower, parsed.Shape.Model, len(result.RiskTags) > 0); policy != nil {
 		result.PolicyName = policy.Raw.Name
@@ -639,7 +670,8 @@ func checkRequestGuardWithConfig(
 				RecentEmpty502Token: result.RecentEmpty502Token,
 			}
 
-			switch compiled.Config.SecondStageMode {
+			effectiveMode := resolveEffectiveSecondStageMode(compiled, group)
+			switch effectiveMode {
 			case operation_setting.SecondStageModeShadowAsync:
 				dispatchSecondStageShadowAsync(
 					reviewer,
@@ -717,6 +749,12 @@ func checkRequestGuardWithConfig(
 						result.addMatchedRule("second_stage:" + verdict.Reviewer)
 						if enforce {
 							result.Decision = RequestGuardDecisionBlocked
+							if compiled.Config.SecondStageViolationCooldownEnabled && userID > 0 {
+								if vCount, holdSec := recordSecondStageViolationCooldown(c, compiled.Config, userID, tokenID); holdSec > 0 {
+									result.addRiskTag("second_stage_violation_cooldown_armed")
+									logger.LogWarn(c, fmt.Sprintf("request_guard: armed violation cooldown user=%d token=%d count=%d hold=%ds", userID, tokenID, vCount, holdSec))
+								}
+							}
 							SaveRequestGuardEvidence(RequestGuardEvidenceCaptureInput{
 								RequestID:     c.GetString(common.RequestIdKey),
 								ContentHash:   parsed.ContentHash,
@@ -1356,6 +1394,33 @@ func RecordEmptyCompletion502(c *gin.Context, channelID int, modelName string) {
 	}
 	logger.LogWarn(c, fmt.Sprintf("request_guard: recorded empty_502 user=%d token=%d channel=%d model=%s risk_shape=%v",
 		userID, tokenID, channelID, truncateRunes(modelName, 64), hasRiskShape))
+
+	// 渠道级空完成 502 滑窗突发告警与熔断止损（覆盖白名单与流式流量，及时止住连续 ev=2）
+	if channelID > 0 && compiled.Config.Empty502ChannelWindowSeconds > 0 &&
+		(compiled.Config.Empty502ChannelAlertThreshold > 0 || compiled.Config.Empty502ChannelTripThreshold > 0) {
+		chKey := fmt.Sprintf("req_guard:empty502:ch:%d", channelID)
+		chCount, err := requestGuardSlideCountScript.Run(ctx, common.RDB, []string{chKey}, common.GetUUID(), compiled.Config.Empty502ChannelWindowSeconds).Int64()
+		if err != nil {
+			requestGuardFailOpen(c, "empty502_channel_count")
+			return
+		}
+		if compiled.Config.Empty502ChannelAlertThreshold > 0 && chCount >= int64(compiled.Config.Empty502ChannelAlertThreshold) {
+			alertReason := fmt.Sprintf("empty_502_channel_burst:ch%d", channelID)
+			logger.LogWarn(c, fmt.Sprintf("request_guard: channel #%d empty_502 burst count=%d/%ds threshold=%d model=%s",
+				channelID, chCount, compiled.Config.Empty502ChannelWindowSeconds, compiled.Config.Empty502ChannelAlertThreshold, truncateRunes(modelName, 64)))
+			emitRequestGuardAlert(c, userID, tokenID, modelName, format, alertReason, "channel_burst", enqueueRequestGuardFinding)
+		}
+		if compiled.Config.Empty502ChannelTripThreshold > 0 && chCount >= int64(compiled.Config.Empty502ChannelTripThreshold) && CascadeEnabled() {
+			tripReason := fmt.Sprintf("空完成 502 渠道突发止损熔断：%ds 内累计 %d 次（阈值 %d）",
+				compiled.Config.Empty502ChannelWindowSeconds, chCount, compiled.Config.Empty502ChannelTripThreshold)
+			if model.TripChannelHealth(channelID, tripReason) {
+				model.RecordChannelTrip(channelID)
+				model.AppendChannelHealthEvent(channelID, model.ChannelHealthEventTrip, tripReason)
+				logger.LogWarn(c, fmt.Sprintf("request_guard: channel #%d tripped by empty_502 burst (%s)", channelID, tripReason))
+				emitRequestGuardAlert(c, userID, tokenID, modelName, format, fmt.Sprintf("empty_502_channel_trip:ch%d", channelID), "channel_trip", enqueueRequestGuardFinding)
+			}
+		}
+	}
 }
 
 // MarkRequestGuardEmpty502RetryCapped 标记本次请求因空完成 502 重试上限而提前终止重试。
@@ -1586,6 +1651,95 @@ func hasNonEmpty502RiskShape(tags []string) bool {
 		}
 	}
 	return false
+}
+
+func resolveEffectiveSecondStageMode(compiled *operation_setting.CompiledRequestGuardConfig, group string) string {
+	if compiled == nil || !compiled.Config.SecondStageEnabled || compiled.Config.SecondStageMode == operation_setting.SecondStageModeOff {
+		return operation_setting.SecondStageModeOff
+	}
+	if len(compiled.SecondStageEnforceGroupSet) == 0 {
+		return compiled.Config.SecondStageMode
+	}
+	if group != "" && compiled.SecondStageEnforceGroupSet[strings.ToLower(strings.TrimSpace(group))] {
+		return operation_setting.SecondStageModeEnforce
+	}
+	if compiled.Config.SecondStageMode == operation_setting.SecondStageModeEnforce {
+		return operation_setting.SecondStageModeShadowAsync
+	}
+	return compiled.Config.SecondStageMode
+}
+
+func resolveViolationCooldownHoldSeconds(steps []operation_setting.RequestGuardCooldownStep, count int64) int {
+	hold := 0
+	for _, step := range steps {
+		if count >= int64(step.Count) && step.HoldSeconds > hold {
+			hold = step.HoldSeconds
+		}
+	}
+	return hold
+}
+
+func secondStageViolationWindowKey(perToken bool, userID, tokenID int) string {
+	if perToken && tokenID > 0 {
+		return fmt.Sprintf("req_guard:jev_viol:t:%d", tokenID)
+	}
+	if userID > 0 {
+		return fmt.Sprintf("req_guard:jev_viol:u:%d", userID)
+	}
+	return ""
+}
+
+func secondStageViolationCooldownLockKey(perToken bool, userID, tokenID int) string {
+	if perToken && tokenID > 0 {
+		return fmt.Sprintf("req_guard:jev_viol:cooldown:t:%d", tokenID)
+	}
+	if userID > 0 {
+		return fmt.Sprintf("req_guard:jev_viol:cooldown:u:%d", userID)
+	}
+	return ""
+}
+
+func isSecondStageViolationCooldownActive(c *gin.Context, cfg operation_setting.RequestGuardConfig, userID, tokenID int) bool {
+	if !common.RedisEnabled || common.RDB == nil {
+		return false
+	}
+	key := secondStageViolationCooldownLockKey(cfg.SecondStageViolationCooldownPerToken, userID, tokenID)
+	if key == "" {
+		return false
+	}
+	ctx, cancel := context.WithTimeout(c.Request.Context(), 150*time.Millisecond)
+	defer cancel()
+	exists, err := common.RDB.Exists(ctx, key).Result()
+	if err != nil {
+		requestGuardFailOpen(c, "jev_viol_cooldown_get")
+		return false
+	}
+	return exists > 0
+}
+
+func recordSecondStageViolationCooldown(c *gin.Context, cfg operation_setting.RequestGuardConfig, userID, tokenID int) (int64, int) {
+	if !common.RedisEnabled || common.RDB == nil {
+		return 0, 0
+	}
+	winKey := secondStageViolationWindowKey(cfg.SecondStageViolationCooldownPerToken, userID, tokenID)
+	lockKey := secondStageViolationCooldownLockKey(cfg.SecondStageViolationCooldownPerToken, userID, tokenID)
+	if winKey == "" || lockKey == "" || cfg.SecondStageViolationWindowSeconds <= 0 {
+		return 0, 0
+	}
+	ctx, cancel := context.WithTimeout(c.Request.Context(), 200*time.Millisecond)
+	defer cancel()
+	count, err := requestGuardSlideCountScript.Run(ctx, common.RDB, []string{winKey}, common.GetUUID(), cfg.SecondStageViolationWindowSeconds).Int64()
+	if err != nil {
+		requestGuardFailOpen(c, "jev_viol_count")
+		return 0, 0
+	}
+	holdSec := resolveViolationCooldownHoldSeconds(cfg.SecondStageViolationCooldownSteps, count)
+	if holdSec > 0 {
+		if err := common.RDB.Set(ctx, lockKey, "1", time.Duration(holdSec)*time.Second).Err(); err != nil {
+			requestGuardFailOpen(c, "jev_viol_cooldown_set")
+		}
+	}
+	return count, holdSec
 }
 
 func shouldTriggerSecondStage(

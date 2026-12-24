@@ -717,6 +717,8 @@ func cloneRequestGuardConfig(cfg operation_setting.RequestGuardConfig) operation
 	cfg.BlacklistUserIDs = append([]int(nil), cfg.BlacklistUserIDs...)
 	cfg.BlacklistTokenIDs = append([]int(nil), cfg.BlacklistTokenIDs...)
 	cfg.BlacklistContentHashes = append([]string(nil), cfg.BlacklistContentHashes...)
+	cfg.SecondStageEnforceGroups = append([]string(nil), cfg.SecondStageEnforceGroups...)
+	cfg.SecondStageViolationCooldownSteps = append([]operation_setting.RequestGuardCooldownStep(nil), cfg.SecondStageViolationCooldownSteps...)
 	cfg.SecondStageFailClosedGroups = append([]string(nil), cfg.SecondStageFailClosedGroups...)
 	cfg.SecondStageFailClosedTokenIDs = append([]int(nil), cfg.SecondStageFailClosedTokenIDs...)
 	cfg.SecondStageFailClosedUserIDs = append([]int(nil), cfg.SecondStageFailClosedUserIDs...)

@@ -110,6 +110,12 @@ type RequestGuardSourcePolicy struct {
 	GrayBlockPercent int      `json:"gray_block_percent"` // action=gray_block 时必填 (1-100)
 }
 
+// RequestGuardCooldownStep 违规冷却阶梯单档配置。
+type RequestGuardCooldownStep struct {
+	Count       int `json:"count"`
+	HoldSeconds int `json:"hold_seconds"`
+}
+
 // RequestGuardConfig New API 入口风控初筛、空完成 502 防放大与二审扩展配置。
 type RequestGuardConfig struct {
 	Enabled             bool   `json:"enabled"`
@@ -156,13 +162,22 @@ type RequestGuardConfig struct {
 	Empty502CooldownHoldSeconds       int      `json:"empty_502_cooldown_hold_seconds"`
 	Empty502FingerprintWindowSeconds  int      `json:"empty_502_fingerprint_window_seconds"`
 	Empty502FingerprintBlockThreshold int      `json:"empty_502_fingerprint_block_threshold"`
+	Empty502ChannelWindowSeconds      int      `json:"empty_502_channel_window_seconds"`
+	Empty502ChannelAlertThreshold     int      `json:"empty_502_channel_alert_threshold"`
+	Empty502ChannelTripThreshold      int      `json:"empty_502_channel_trip_threshold"`
 
 	// 高危来源/分组策略
 	SourcePolicies []RequestGuardSourcePolicy `json:"source_policies"`
 
 	// 二审扩展（阶段 2 #372 接 TypeSafe AI Jev）
 	SecondStageEnabled                   bool     `json:"second_stage_enabled"`
-	SecondStageMode                      string   `json:"second_stage_mode"`                         // off | shadow_async | shadow_sync | enforce
+	SecondStageMode                      string                     `json:"second_stage_mode"`                         // off | shadow_async | shadow_sync | enforce
+	SecondStageEnforceGroups             []string                   `json:"second_stage_enforce_groups"`               // 非空时仅对匹配分组启用同步 enforce，其余 enforce 降级为 shadow_async
+	SecondStageViolationCooldownEnabled  bool                       `json:"second_stage_violation_cooldown_enabled"`   // 同步 Jev 拦截达到阶梯次数后临时冷却
+	SecondStageViolationWindowSeconds    int                        `json:"second_stage_violation_window_seconds"`     // 违规计数滑窗时长（秒）
+	SecondStageViolationCooldownRiskOnly bool                       `json:"second_stage_violation_cooldown_risk_only"` // 仅冷却高危形态请求，避免误伤正常编程
+	SecondStageViolationCooldownPerToken bool                       `json:"second_stage_violation_cooldown_per_token"` // 按 token 维度冷却（关闭则按 user）
+	SecondStageViolationCooldownSteps    []RequestGuardCooldownStep `json:"second_stage_violation_cooldown_steps"`     // 冷却阶梯（按 count 升序）
 	SecondStageEndpoint                  string   `json:"second_stage_endpoint"`                     // 默认 https://api.typesafe.ai/v1/systemone
 	SecondStageModel                     string   `json:"second_stage_model"`                        // 默认 jev-latest
 	SecondStageTimeoutMs                 int      `json:"second_stage_timeout_ms"`                   // 默认 1500
@@ -222,6 +237,7 @@ type CompiledRequestGuardConfig struct {
 	Empty502Keywords              []string
 	CompiledPolicies              []CompiledSourcePolicy
 	SecondStageTriggerTagSet      map[string]bool
+	SecondStageEnforceGroupSet    map[string]bool
 	SecondStageFailClosedGroupSet map[string]bool
 	SecondStageFailClosedTokenSet map[int]bool
 	SecondStageFailClosedUserSet  map[int]bool
@@ -599,10 +615,23 @@ func DefaultRequestGuardConfig() RequestGuardConfig {
 		Empty502CooldownHoldSeconds:       900,
 		Empty502FingerprintWindowSeconds:  300,
 		Empty502FingerprintBlockThreshold: 1,
+		Empty502ChannelWindowSeconds:      300,
+		Empty502ChannelAlertThreshold:     3,
+		Empty502ChannelTripThreshold:      5,
 
 		SourcePolicies:                       []RequestGuardSourcePolicy{},
 		SecondStageEnabled:                   false,
 		SecondStageMode:                      SecondStageModeShadowAsync,
+		SecondStageEnforceGroups:             []string{},
+		SecondStageViolationCooldownEnabled:  true,
+		SecondStageViolationWindowSeconds:    600,
+		SecondStageViolationCooldownRiskOnly: true,
+		SecondStageViolationCooldownPerToken: true,
+		SecondStageViolationCooldownSteps: []RequestGuardCooldownStep{
+			{Count: 3, HoldSeconds: 60},
+			{Count: 6, HoldSeconds: 300},
+			{Count: 10, HoldSeconds: 900},
+		},
 		SecondStageEndpoint:                  DefaultJevEndpoint,
 		SecondStageModel:                     DefaultJevModel,
 		SecondStageTimeoutMs:                 2000,
@@ -725,6 +754,47 @@ func CompileRequestGuardConfig(cfg RequestGuardConfig) (*CompiledRequestGuardCon
 	}
 	if cfg.Empty502FingerprintBlockThreshold < 0 {
 		return nil, fmt.Errorf("empty_502_fingerprint_block_threshold must be >= 0")
+	}
+	if cfg.Empty502ChannelWindowSeconds == 0 {
+		cfg.Empty502ChannelWindowSeconds = 300
+	} else if cfg.Empty502ChannelWindowSeconds < 60 || cfg.Empty502ChannelWindowSeconds > 86400 {
+		return nil, fmt.Errorf("empty_502_channel_window_seconds must be in [60, 86400]")
+	}
+	if cfg.Empty502ChannelAlertThreshold < 0 {
+		return nil, fmt.Errorf("empty_502_channel_alert_threshold must be >= 0")
+	}
+	if cfg.Empty502ChannelTripThreshold < 0 {
+		return nil, fmt.Errorf("empty_502_channel_trip_threshold must be >= 0")
+	}
+
+	if cfg.SecondStageViolationWindowSeconds == 0 {
+		cfg.SecondStageViolationWindowSeconds = 600
+	} else if cfg.SecondStageViolationWindowSeconds < 60 || cfg.SecondStageViolationWindowSeconds > 86400 {
+		return nil, fmt.Errorf("second_stage_violation_window_seconds must be in [60, 86400]")
+	}
+	if len(cfg.SecondStageViolationCooldownSteps) > 8 {
+		return nil, fmt.Errorf("second_stage_violation_cooldown_steps exceeds max 8 entries")
+	}
+	if len(cfg.SecondStageViolationCooldownSteps) > 0 {
+		steps := make([]RequestGuardCooldownStep, len(cfg.SecondStageViolationCooldownSteps))
+		copy(steps, cfg.SecondStageViolationCooldownSteps)
+		seenCounts := make(map[int]struct{}, len(steps))
+		for i, step := range steps {
+			if step.Count < 1 {
+				return nil, fmt.Errorf("second_stage_violation_cooldown_steps[%d]: count must be >= 1", i)
+			}
+			if step.HoldSeconds < 10 || step.HoldSeconds > 86400 {
+				return nil, fmt.Errorf("second_stage_violation_cooldown_steps[%d]: hold_seconds must be in [10, 86400]", i)
+			}
+			if _, dup := seenCounts[step.Count]; dup {
+				return nil, fmt.Errorf("second_stage_violation_cooldown_steps[%d]: duplicate count %d", i, step.Count)
+			}
+			seenCounts[step.Count] = struct{}{}
+		}
+		sort.Slice(steps, func(i, j int) bool {
+			return steps[i].Count < steps[j].Count
+		})
+		cfg.SecondStageViolationCooldownSteps = steps
 	}
 
 	cfg.SecondStageMode = strings.ToLower(strings.TrimSpace(cfg.SecondStageMode))
@@ -870,6 +940,7 @@ func CompileRequestGuardConfig(cfg RequestGuardConfig) (*CompiledRequestGuardCon
 		HighRiskGroupSet:              normalizeLowerSet(cfg.HighRiskGroups),
 		Empty502Keywords:              normalizeLowerSlice(cfg.Empty502Keywords),
 		SecondStageTriggerTagSet:      normalizeLowerSet(cfg.SecondStageTriggerTags),
+		SecondStageEnforceGroupSet:    normalizeLowerSet(cfg.SecondStageEnforceGroups),
 		SecondStageFailClosedGroupSet: normalizeLowerSet(cfg.SecondStageFailClosedGroups),
 		SecondStageFailClosedTokenSet: normalizeIDSet(cfg.SecondStageFailClosedTokenIDs),
 		SecondStageFailClosedUserSet:  normalizeIDSet(cfg.SecondStageFailClosedUserIDs),

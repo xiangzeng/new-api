@@ -97,6 +97,21 @@ type NewAPIError struct {
 	errorCode      ErrorCode
 	StatusCode     int
 	Metadata       json.RawMessage
+	retryAfter     string
+}
+
+func (e *NewAPIError) GetRetryAfter() string {
+	if e == nil {
+		return ""
+	}
+	return e.retryAfter
+}
+
+func (e *NewAPIError) SetRetryAfter(v string) {
+	if e == nil {
+		return
+	}
+	e.retryAfter = strings.TrimSpace(v)
 }
 
 // Unwrap enables errors.Is / errors.As to work with NewAPIError by exposing the underlying error.

@@ -63,6 +63,7 @@ const (
 	EvidenceReasonSourcePolicyShadow        = "source_policy_shadow"
 	EvidenceReasonSecondStageFailClos       = "second_stage_fail_closed"
 	EvidenceReasonSecondStageBlock          = "second_stage_block"
+	EvidenceReasonSecondStageCooldown       = "second_stage_violation_cooldown"
 	EvidenceReasonShadowFlag                = "shadow_flag"
 	EvidenceReasonRiskLevelBlock            = "risk_level_block"
 	EvidenceReasonEmptyCompletion502        = "empty_completion_502"

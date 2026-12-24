@@ -589,11 +589,23 @@ export interface RequestGuardConfig {
   empty_502_cooldown_hold_seconds: number
   empty_502_fingerprint_window_seconds: number
   empty_502_fingerprint_block_threshold: number
+  empty_502_channel_window_seconds?: number
+  empty_502_channel_alert_threshold?: number
+  empty_502_channel_trip_threshold?: number
 
   source_policies: RequestGuardSourcePolicy[]
 
   second_stage_enabled: boolean
   second_stage_mode: RequestGuardSecondStageMode
+  second_stage_enforce_groups?: string[]
+  second_stage_violation_cooldown_enabled?: boolean
+  second_stage_violation_window_seconds?: number
+  second_stage_violation_cooldown_risk_only?: boolean
+  second_stage_violation_cooldown_per_token?: boolean
+  second_stage_violation_cooldown_steps?: {
+    count: number
+    hold_seconds: number
+  }[]
   second_stage_endpoint: string
   second_stage_model: string
   second_stage_timeout_ms: number

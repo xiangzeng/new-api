@@ -112,6 +112,9 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
 				return
 			}
 			newAPIError.SetMessage(common.MessageWithRequestId(newAPIError.Error(), requestId))
+			if ra := newAPIError.GetRetryAfter(); ra != "" {
+				c.Header("Retry-After", ra)
+			}
 			switch relayFormat {
 			case types.RelayFormatOpenAIRealtime:
 				helper.WssError(c, ws, newAPIError.ToOpenAIError())
@@ -373,6 +376,9 @@ func shouldRecordPerfMetricsFailure(c *gin.Context, apiErr *types.NewAPIError) b
 		types.ErrorCodeTokenDailyQuotaExhausted:
 		return false
 	}
+	if service.IsChannelBackpressureError(apiErr) {
+		return false
+	}
 	if !types.IsChannelError(apiErr) && apiErr.StatusCode >= http.StatusBadRequest && apiErr.StatusCode < http.StatusInternalServerError {
 		return false
 	}
@@ -510,7 +516,7 @@ func cascadeShouldRetry(c *gin.Context, info *relaycommon.RelayInfo, openaiErr *
 	if code := openaiErr.StatusCode; code >= 200 && code < 300 {
 		return false
 	}
-	return service.IsChannelFaultError(openaiErr) || service.IsChannelCapacityError(openaiErr)
+	return service.IsChannelFaultError(openaiErr) || service.IsChannelCapacityError(openaiErr) || service.IsChannelBackpressureError(openaiErr)
 }
 
 func processChannelError(c *gin.Context, channelError types.ChannelError, err *types.NewAPIError) {
@@ -518,6 +524,7 @@ func processChannelError(c *gin.Context, channelError types.ChannelError, err *t
 	// 级联模式：故障类错误记入健康注册表（可能触发熔断），并处理当前会话的渠道亲和：
 	// 旧模式清除亲和、成功后重绑到新渠道；归属模式保留归属、本次绕行、恢复后回归。
 	capacityErr := service.CascadeEnabled() && service.IsChannelCapacityError(err)
+	backpressureErr := service.IsChannelBackpressureError(err)
 	if service.CascadeEnabled() {
 		if capacityErr {
 			// 容量类错误（本次请求超出该渠道输入上限）是请求级的：计 attempt 不计 fault、不熔断、不改归属，
@@ -525,6 +532,10 @@ func processChannelError(c *gin.Context, channelError types.ChannelError, err *t
 			model.RecordChannelAttempt(channelError.ChannelId, model.ChannelAttemptOther, 0, 0, false)
 			service.RecordChannelAffinityCapacityDetour(c, channelError.ChannelId)
 			logger.LogWarn(c, fmt.Sprintf("级联：渠道 #%d（%s）报本次请求超出输入上限，换渠道重试且不计故障", channelError.ChannelId, channelError.ChannelName))
+		} else if backpressureErr {
+			// 满槽/过载背压是受控保护信号：计 attempt 不计 fault、不熔断、不改归属、不禁用
+			model.RecordChannelAttempt(channelError.ChannelId, model.ChannelAttemptOther, 0, 0, false)
+			logger.LogWarn(c, fmt.Sprintf("级联：渠道 #%d（%s）触发满槽背压（HTTP %d），本次尝试换渠道但不计故障、不熔断、不禁用", channelError.ChannelId, channelError.ChannelName, err.StatusCode))
 		} else if service.IsChannelFaultError(err) {
 			model.RecordChannelAttempt(channelError.ChannelId, model.ChannelAttemptFault, 0, 0, false)
 			if model.MarkChannelHealthFailure(channelError.ChannelId, err.ErrorWithStatusCode()) {
@@ -543,8 +554,8 @@ func processChannelError(c *gin.Context, channelError types.ChannelError, err *t
 	}
 	// 不要使用context获取渠道信息，异步处理时可能会出现渠道信息不一致的情况
 	// do not use context to get channel info, there may be inconsistent channel info when processing asynchronously
-	// 容量类错误是请求级的，不应让渠道被自动禁用
-	if !capacityErr && service.ShouldDisableChannel(err) && channelError.AutoBan {
+	// 容量类错误与满槽背压是受控保护信号，绝不触发渠道自动禁用
+	if !capacityErr && !backpressureErr && service.ShouldDisableChannel(err) && channelError.AutoBan {
 		gopool.Go(func() {
 			service.DisableChannel(channelError, err.ErrorWithStatusCode())
 		})

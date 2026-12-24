@@ -206,3 +206,49 @@ func TestClassifyStreamEndIncompleteEOF(t *testing.T) {
 		t.Error("EOF should be success when the switch is off")
 	}
 }
+
+func TestIsChannelBackpressureError(t *testing.T) {
+	withCascadeSetting(t)
+
+	// HTTP 529（Kiro-RS 会话槽位硬上限）→ 背压信号，不计渠道故障
+	slot529 := types.NewErrorWithStatusCode(errors.New("All healthy credentials have reached max active session slots"), types.ErrorCodeBadResponse, 529)
+	if !IsChannelBackpressureError(slot529) {
+		t.Error("HTTP 529 should be classified as backpressure")
+	}
+	if IsChannelFaultError(slot529) {
+		t.Error("HTTP 529 should not be classified as channel fault")
+	}
+
+	// Claude overloaded_error / slot_busy 文案（即使状态码为 429）→ 背压信号，不计渠道故障
+	overloaded429 := types.WithClaudeError(types.ClaudeError{
+		Type:    "overloaded_error",
+		Message: "当前号池活跃会话槽位已满，请稍后重试。",
+	}, http.StatusTooManyRequests)
+	if !IsChannelBackpressureError(overloaded429) {
+		t.Error("429 overloaded_error should be classified as backpressure")
+	}
+	if IsChannelFaultError(overloaded429) {
+		t.Error("429 overloaded_error should not be classified as channel fault")
+	}
+
+	slotBusy429 := newStatusError(http.StatusTooManyRequests, "upstream returned slot_busy")
+	if !IsChannelBackpressureError(slotBusy429) {
+		t.Error("429 slot_busy should be classified as backpressure")
+	}
+	if IsChannelFaultError(slotBusy429) {
+		t.Error("429 slot_busy should not be classified as channel fault")
+	}
+
+	// 普通第三方上游 429（无满槽/过载特征）保持原有故障语义，不破坏兼容
+	plain429 := newStatusError(http.StatusTooManyRequests, "rate limit exceeded")
+	if IsChannelBackpressureError(plain429) {
+		t.Error("plain 429 should not be classified as backpressure")
+	}
+	if !IsChannelFaultError(plain429) {
+		t.Error("plain 429 should remain a channel fault")
+	}
+
+	if IsChannelBackpressureError(nil) {
+		t.Error("nil should not be backpressure")
+	}
+}

@@ -2,15 +2,21 @@ package controller
 
 import (
 	"errors"
+	"io"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 
+	"github.com/QuantumNous/new-api/common"
+	"github.com/QuantumNous/new-api/model"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
 	"github.com/QuantumNous/new-api/relaykit/types"
+	"github.com/QuantumNous/new-api/service"
 	"github.com/QuantumNous/new-api/setting/operation_setting"
 	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 func groupNames(groups []cascadeGroupItem) []string {
@@ -195,4 +201,50 @@ func TestCascadeShouldRetryCapacityError(t *testing.T) {
 
 	setting.CapacityDetourKeywords = nil
 	assert.False(t, cascadeShouldRetry(ctx, info, capacityErr, 3), "未配置关键词时行为不变")
+}
+
+func TestBackpressure529RetryNoTripNoDisableAndRetryAfter(t *testing.T) {
+	setting := operation_setting.GetCascadeSetting()
+	origSetting := *setting
+	origDisableEnabled := common.AutomaticDisableChannelEnabled
+	origDisableRanges := operation_setting.AutomaticDisableStatusCodeRanges
+	t.Cleanup(func() {
+		*setting = origSetting
+		common.AutomaticDisableChannelEnabled = origDisableEnabled
+		operation_setting.AutomaticDisableStatusCodeRanges = origDisableRanges
+		model.ResetChannelHealth(9991)
+	})
+
+	setting.Enabled = true
+	setting.FailureThreshold = 1
+	setting.CooldownSeconds = 60
+	common.AutomaticDisableChannelEnabled = true
+	ranges, err := operation_setting.ParseHTTPStatusCodeRanges("401,429,529")
+	require.NoError(t, err)
+	operation_setting.AutomaticDisableStatusCodeRanges = ranges
+
+	// 1. RelayErrorHandler 保留上游 Retry-After 响应头
+	httpResp := &http.Response{
+		StatusCode: 529,
+		Header:     http.Header{"Retry-After": []string{"5"}},
+		Body:       io.NopCloser(strings.NewReader(`{"type":"error","error":{"type":"overloaded_error","message":"All healthy credentials have reached max active session slots"}}`)),
+	}
+	parsedErr := service.RelayErrorHandler(t.Context(), httpResp, false)
+	require.NotNil(t, parsedErr)
+	assert.Equal(t, 529, parsedErr.StatusCode)
+	assert.Equal(t, "5", parsedErr.GetRetryAfter())
+
+	// 2. 级联允许单次请求平滑换渠道，且不计入 perf_metrics 失败
+	gin.SetMode(gin.TestMode)
+	ctx, _ := gin.CreateTestContext(httptest.NewRecorder())
+	ctx.Request = httptest.NewRequest(http.MethodPost, "/v1/messages", nil)
+	info := &relaycommon.RelayInfo{}
+	assert.True(t, cascadeShouldRetry(ctx, info, parsedErr, 2), "529 满槽应允许平滑尝试下一渠道")
+	assert.False(t, shouldRecordPerfMetricsFailure(ctx, parsedErr), "529 满槽不应计入性能故障率")
+
+	// 3. processChannelError 不会熔断渠道也不会触发自动禁用（AutoBan=true 下同样安全）
+	model.ResetChannelHealth(9991)
+	processChannelError(ctx, *types.NewChannelError(9991, 14, "kiro-canary", false, "", true), parsedErr)
+	assert.True(t, model.IsChannelHealthAvailable(9991), "529 满槽绝不可触发级联熔断")
+	assert.False(t, service.ShouldDisableChannel(parsedErr), "529 满槽绝不可触发自动禁用")
 }

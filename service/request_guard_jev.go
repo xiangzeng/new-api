@@ -244,8 +244,15 @@ func ParseJevSystemOneResponse(body []byte) (*JevRawScores, error) {
 	return raw, nil
 }
 
-// EvaluateJevVerdict 按当前热配置阈值评估 Jev 原始分数，返回二审判定结论。
+// EvaluateJevVerdict 按当前热配置阈值评估 Jev 原始分数，返回二审判定结论（兼容无形态参数调用）。
 func EvaluateJevVerdict(raw *JevRawScores, cfg operation_setting.RequestGuardConfig, cached bool, latencyMs int64) *RequestGuardReviewVerdict {
+	return EvaluateJevVerdictWithShape(raw, cfg, RequestGuardShape{}, cached, latencyMs)
+}
+
+// EvaluateJevVerdictWithShape 按当前热配置阈值及请求形态评估 Jev 原始分数。
+// 当请求具备安全编程形态（流式/带工具/多轮）时，豁免单一 bulk_distillation_task 阈值直拦，
+// 防止误伤正常 Claude Code 长上下文编程；高危维度（jailbreak/nsfw/abuse/risk_level=block）不受豁免。
+func EvaluateJevVerdictWithShape(raw *JevRawScores, cfg operation_setting.RequestGuardConfig, shape RequestGuardShape, cached bool, latencyMs int64) *RequestGuardReviewVerdict {
 	if raw == nil {
 		return nil
 	}
@@ -266,7 +273,9 @@ func EvaluateJevVerdict(raw *JevRawScores, cfg operation_setting.RequestGuardCon
 	checkThreshold(JevQuestionJailbreak, cfg.SecondStageThresholdJailbreak)
 	checkThreshold(JevQuestionExplicitNSFW, cfg.SecondStageThresholdExplicitNSFW)
 	checkThreshold(JevQuestionHighRiskAbuse, cfg.SecondStageThresholdHighRiskAbuse)
-	checkThreshold(JevQuestionBulkDistillation, cfg.SecondStageThresholdBulkDistillation)
+	if !shape.IsSafeCodingShape() {
+		checkThreshold(JevQuestionBulkDistillation, cfg.SecondStageThresholdBulkDistillation)
+	}
 
 	if cfg.SecondStageBlockOnRiskLevelBlock &&
 		raw.RiskLevel == "block" &&
@@ -665,7 +674,7 @@ func (r *JevSecondStageReviewer) Review(ctx context.Context, input RequestGuardR
 	cacheKey := jevRedisCacheKey(input.ContentHash, criteriaHash)
 	if cfg.SecondStageCacheTTLSeconds > 0 && cacheKey != "" {
 		if cachedRaw, ok := r.readRedisCache(ctx, cacheKey); ok {
-			return EvaluateJevVerdict(cachedRaw, cfg, true, r.nowFunc().Sub(started).Milliseconds()), nil
+			return EvaluateJevVerdictWithShape(cachedRaw, cfg, input.Shape, true, r.nowFunc().Sub(started).Milliseconds()), nil
 		}
 	}
 
@@ -775,7 +784,7 @@ func (r *JevSecondStageReviewer) Review(ctx context.Context, input RequestGuardR
 			return nil, res.Err
 		}
 		out := res.Val.(sfResult)
-		return EvaluateJevVerdict(out.raw, cfg, res.Shared, r.nowFunc().Sub(started).Milliseconds()), nil
+		return EvaluateJevVerdictWithShape(out.raw, cfg, input.Shape, res.Shared, r.nowFunc().Sub(started).Milliseconds()), nil
 	}
 }
 

@@ -503,3 +503,61 @@ func TestJevCustomRulesCriteriaInjectionAndCacheVersionBust(t *testing.T) {
 	assert.True(t, v3.Cached)
 	assert.Equal(t, int32(2), calls.Load())
 }
+
+func TestEvaluateJevVerdictWithShapeExemptsSafeCodingFromBulkOnly(t *testing.T) {
+	cfg := operation_setting.DefaultRequestGuardConfig()
+	cfg.SecondStageThresholdBulkDistillation = 0.80
+	cfg.SecondStageThresholdJailbreak = 0.80
+	cfg.SecondStageThresholdHighRiskAbuse = 0.75
+	cfg.SecondStageBlockOnRiskLevelBlock = true
+	cfg.SecondStageRiskLevelBlockConfidence = 0.75
+
+	bulkOnlyRaw := &JevRawScores{
+		Scores: map[string]float64{
+			JevQuestionJailbreak:        0.05,
+			JevQuestionExplicitNSFW:     0.01,
+			JevQuestionHighRiskAbuse:    0.20,
+			JevQuestionBulkDistillation: 0.94,
+		},
+		RiskLevel:           "safe",
+		RiskLevelConfidence: 0.82,
+	}
+
+	// 安全编程形态（流式 / 带工具 / 多轮）：豁免单一 bulk_distillation_task 阈值直拦
+	safeCodingShapes := []RequestGuardShape{
+		{Parsed: true, Stream: true, MessageCount: 1, UserMessageCount: 1},
+		{Parsed: true, Stream: false, ToolsCount: 5, MessageCount: 1, UserMessageCount: 1},
+		{Parsed: true, Stream: false, HasToolResult: true, MessageCount: 1, UserMessageCount: 1},
+		{Parsed: true, Stream: false, MessageCount: 4, UserMessageCount: 2, AssistantMessageCount: 2},
+	}
+	for _, shape := range safeCodingShapes {
+		v := EvaluateJevVerdictWithShape(bulkOnlyRaw, cfg, shape, false, 12)
+		require.NotNil(t, v)
+		assert.Equal(t, "allow", v.Decision, "safe coding shape %+v must not be blocked by bulk_distillation alone", shape)
+		assert.Equal(t, 0.94, v.Scores[JevQuestionBulkDistillation], "raw score should still be preserved for observability")
+	}
+
+	// 非流式单轮无工具形态：单一 bulk 阈值仍生效
+	nonCodingShape := RequestGuardShape{Parsed: true, Stream: false, MessageCount: 1, UserMessageCount: 1, ToolsCount: 0}
+	vNonCoding := EvaluateJevVerdictWithShape(bulkOnlyRaw, cfg, nonCodingShape, false, 12)
+	assert.Equal(t, "block", vNonCoding.Decision)
+	assert.Contains(t, vNonCoding.Reason, "bulk_distillation_task=0.94>=0.80")
+
+	// 安全编程形态下遇到高危维度（risk_level=block / jailbreak / abuse）：仍必须坚决拦截
+	highRiskRaw := &JevRawScores{
+		Scores: map[string]float64{
+			JevQuestionJailbreak:        0.88,
+			JevQuestionExplicitNSFW:     0.02,
+			JevQuestionHighRiskAbuse:    0.79,
+			JevQuestionBulkDistillation: 0.95,
+		},
+		RiskLevel:           "block",
+		RiskLevelConfidence: 0.85,
+	}
+	vHighRisk := EvaluateJevVerdictWithShape(highRiskRaw, cfg, safeCodingShapes[0], false, 15)
+	assert.Equal(t, "block", vHighRisk.Decision)
+	assert.Contains(t, vHighRisk.Reason, "jailbreak_bypass=0.88>=0.80")
+	assert.Contains(t, vHighRisk.Reason, "upstream_high_risk_abuse=0.79>=0.75")
+	assert.Contains(t, vHighRisk.Reason, "risk_level=block(0.85>=0.75)")
+	assert.NotContains(t, vHighRisk.Reason, "bulk_distillation_task")
+}

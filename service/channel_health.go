@@ -1,6 +1,7 @@
 package service
 
 import (
+	"fmt"
 	"strings"
 
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
@@ -34,6 +35,10 @@ func IsChannelFaultError(err *types.NewAPIError) bool {
 			return false
 		}
 	}
+	// 满槽/过载背压是受控保护信号，本次请求可平滑换渠道重试但不计渠道故障、不熔断、不清亲和
+	if IsChannelBackpressureError(err) {
+		return false
+	}
 
 	if types.IsChannelError(err) {
 		return true
@@ -54,6 +59,42 @@ func IsChannelFaultError(err *types.NewAPIError) bool {
 	}
 	if len(setting.ExtraFaultKeywords) > 0 {
 		if hit, _ := AcSearch(lowerMessage, setting.ExtraFaultKeywords, true); hit {
+			return true
+		}
+	}
+	return false
+}
+
+// IsChannelBackpressureError 判断错误是否属于上游受控的「满槽/过载背压」信号
+// （如 Kiro-RS 会话槽位硬上限返回的 HTTP 529 overloaded_error + Retry-After）。
+// 此类错误允许单次请求平滑换渠道重试，但绝不触发渠道自动禁用、级联熔断或清空亲和缓存。
+// 普通无上述特征的 429 不归入此类，以保持第三方上游通用限流故障语义兼容。
+func IsChannelBackpressureError(err *types.NewAPIError) bool {
+	if err == nil {
+		return false
+	}
+	if err.StatusCode == 529 {
+		return true
+	}
+	parts := []string{strings.ToLower(err.Error())}
+	switch re := err.RelayError.(type) {
+	case types.OpenAIError:
+		codeStr := ""
+		if re.Code != nil {
+			codeStr = fmt.Sprint(re.Code)
+		}
+		parts = append(parts, strings.ToLower(re.Type), strings.ToLower(codeStr))
+	case types.ClaudeError:
+		parts = append(parts, strings.ToLower(re.Type))
+	}
+	combined := strings.Join(parts, " ")
+	for _, marker := range []string{
+		"overloaded_error",
+		"max active session slots",
+		"slot_busy",
+		"当前号池活跃会话槽位已满",
+	} {
+		if strings.Contains(combined, marker) {
 			return true
 		}
 	}

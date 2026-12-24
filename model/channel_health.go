@@ -83,6 +83,38 @@ func MarkChannelHealthFailure(channelId int, errMsg string) bool {
 	return false
 }
 
+// TripChannelHealth 主动将指定渠道置为熔断冷却（用于连续空完成 502 等突发止损）。
+// 返回值表示本次调用是否从「可用」切换为「熔断冷却」（用于去重记录事件与告警）。
+func TripChannelHealth(channelId int, reason string) bool {
+	if channelId <= 0 {
+		return false
+	}
+	setting := operation_setting.GetCascadeSetting()
+	now := time.Now()
+
+	channelHealthLock.Lock()
+	defer channelHealthLock.Unlock()
+
+	entry, ok := channelHealthRegistry[channelId]
+	if !ok {
+		entry = &channelHealthEntry{}
+		channelHealthRegistry[channelId] = entry
+	}
+	wasTripped := entry.tripped
+	entry.tripped = true
+	if !wasTripped {
+		entry.trippedAt = now
+	}
+	entry.recoverySuccesses = 0
+	entry.cooldownUntil = now.Add(time.Duration(setting.GetCooldownSeconds()) * time.Second)
+	if len(reason) > 512 {
+		reason = reason[:512]
+	}
+	entry.lastError = reason
+	entry.lastErrorAt = now
+	return !wasTripped
+}
+
 // MarkChannelHealthSuccess 记录一次成功（真实请求或探活均可）。
 // 熔断中的渠道连续成功达到恢复门槛后回到健康状态；健康渠道则清零失败计数。
 // 返回值表示本次调用是否完成了恢复（从不可用变为可用）。

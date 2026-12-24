@@ -10,6 +10,7 @@ import (
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
+	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/pkg/usageanomaly"
 	"github.com/QuantumNous/new-api/relaykit/types"
 	"github.com/QuantumNous/new-api/setting/operation_setting"
@@ -388,4 +389,144 @@ func TestRequestGuardSecondStageHook(t *testing.T) {
 	_, rej2 := checkRequestGuardWithConfig(c2, types.RelayFormatClaude, []byte(riskBody), false, compiled, nil)
 	require.Nil(t, rej2)
 	assert.Equal(t, 1, stubErr.calls)
+}
+
+func TestRequestGuardEnforceGroupsAndShadowFallback(t *testing.T) {
+	setupGuardMiniRedis(t)
+	cfg := operation_setting.DefaultRequestGuardConfig()
+	cfg.SecondStageEnabled = true
+	cfg.SecondStageMode = operation_setting.SecondStageModeEnforce
+	cfg.SecondStageEnforceGroups = []string{"claude-kiro", "kiro-高缓"}
+	cfg.SecondStageViolationCooldownEnabled = false
+	compiled, err := operation_setting.CompileRequestGuardConfig(cfg)
+	require.NoError(t, err)
+
+	stub := &stubSecondStageReviewer{
+		name: "jev-group-stub",
+		verdict: &RequestGuardReviewVerdict{
+			Decision:  "block",
+			RiskLevel: "block",
+			Scores:    map[string]float64{"upstream_high_risk_abuse": 0.92},
+		},
+	}
+	RegisterSecondStageReviewer(stub)
+	t.Cleanup(func() { RegisterSecondStageReviewer(nil) })
+
+	riskBody := `{"model":"claude-opus-5-5","stream":false,"messages":[{"role":"user","content":"suspicious group payload"}]}`
+
+	// 命中 second_stage_enforce_groups：同步拦在进槽前
+	cKiro := newGuardTestContext(201, 3001, "claude-kiro", "Go-http-client/2.0", "", "req-grp-kiro")
+	resKiro, rejKiro := checkRequestGuardWithConfig(cKiro, types.RelayFormatClaude, []byte(riskBody), false, compiled, nil)
+	require.NotNil(t, rejKiro)
+	assert.Equal(t, http.StatusForbidden, rejKiro.StatusCode)
+	assert.Equal(t, RequestGuardDecisionBlocked, resKiro.Decision)
+
+	// 未命中 second_stage_enforce_groups：降级为 shadow_async，不阻塞主请求
+	cOther := newGuardTestContext(202, 3002, "CLAUDE-MAX", "Go-http-client/2.0", "", "req-grp-other")
+	resOther, rejOther := checkRequestGuardWithConfig(cOther, types.RelayFormatClaude, []byte(riskBody), false, compiled, nil)
+	require.Nil(t, rejOther)
+	assert.Equal(t, RequestGuardDecisionGrayTagged, resOther.Decision)
+	WaitRequestGuardAsyncForTest()
+	require.NotNil(t, resOther.GetSecondStage())
+	assert.Equal(t, "shadow_flag", resOther.GetSecondStage().Decision)
+}
+
+func TestRequestGuardSecondStageViolationCooldownLadder(t *testing.T) {
+	setupGuardMiniRedis(t)
+	cfg := operation_setting.DefaultRequestGuardConfig()
+	cfg.SecondStageEnabled = true
+	cfg.SecondStageMode = operation_setting.SecondStageModeEnforce
+	cfg.SecondStageEnforceGroups = []string{"claude-kiro"}
+	cfg.SecondStageViolationCooldownEnabled = true
+	cfg.SecondStageViolationWindowSeconds = 600
+	cfg.SecondStageViolationCooldownRiskOnly = true
+	cfg.SecondStageViolationCooldownPerToken = true
+	cfg.SecondStageViolationCooldownSteps = []operation_setting.RequestGuardCooldownStep{
+		{Count: 4, HoldSeconds: 300},
+		{Count: 2, HoldSeconds: 60},
+	}
+	compiled, err := operation_setting.CompileRequestGuardConfig(cfg)
+	require.NoError(t, err)
+	// 校验按 count 升序归一化
+	assert.Equal(t, 2, compiled.Config.SecondStageViolationCooldownSteps[0].Count)
+	assert.Equal(t, 4, compiled.Config.SecondStageViolationCooldownSteps[1].Count)
+	assert.Equal(t, 0, resolveViolationCooldownHoldSeconds(compiled.Config.SecondStageViolationCooldownSteps, 1))
+	assert.Equal(t, 60, resolveViolationCooldownHoldSeconds(compiled.Config.SecondStageViolationCooldownSteps, 2))
+	assert.Equal(t, 60, resolveViolationCooldownHoldSeconds(compiled.Config.SecondStageViolationCooldownSteps, 3))
+	assert.Equal(t, 300, resolveViolationCooldownHoldSeconds(compiled.Config.SecondStageViolationCooldownSteps, 4))
+
+	stub := &stubSecondStageReviewer{
+		name: "jev-cool-stub",
+		verdict: &RequestGuardReviewVerdict{
+			Decision:  "block",
+			RiskLevel: "block",
+			Scores:    map[string]float64{"jailbreak_bypass": 0.95},
+		},
+	}
+	RegisterSecondStageReviewer(stub)
+	t.Cleanup(func() { RegisterSecondStageReviewer(nil) })
+
+	riskBody := `{"model":"claude-opus-5-5","stream":false,"messages":[{"role":"user","content":"attack payload"}]}`
+	// 第 1 次 Jev block：未到档位，不装锁
+	c1 := newGuardTestContext(301, 4001, "claude-kiro", "Go-http-client/2.0", "", "req-cool-1")
+	_, rej1 := checkRequestGuardWithConfig(c1, types.RelayFormatClaude, []byte(riskBody), false, compiled, nil)
+	require.NotNil(t, rej1)
+	assert.Equal(t, http.StatusForbidden, rej1.StatusCode)
+	assert.Equal(t, 1, stub.calls)
+
+	// 第 2 次 Jev block：达到 Count=2 档位，装入 60s 冷却锁
+	c2 := newGuardTestContext(301, 4001, "claude-kiro", "Go-http-client/2.0", "", "req-cool-2")
+	res2, rej2 := checkRequestGuardWithConfig(c2, types.RelayFormatClaude, []byte(riskBody), false, compiled, nil)
+	require.NotNil(t, rej2)
+	assert.Equal(t, http.StatusForbidden, rej2.StatusCode)
+	assert.Contains(t, res2.RiskTags, "second_stage_violation_cooldown_armed")
+	assert.Equal(t, 2, stub.calls)
+
+	// 第 3 次高危请求：在进入 Jev 和上游槽位前直接 429 冷却拦截，不再调用 Jev
+	c3 := newGuardTestContext(301, 4001, "claude-kiro", "Go-http-client/2.0", "", "req-cool-3")
+	res3, rej3 := checkRequestGuardWithConfig(c3, types.RelayFormatClaude, []byte(riskBody), false, compiled, nil)
+	require.NotNil(t, rej3)
+	assert.Equal(t, http.StatusTooManyRequests, rej3.StatusCode)
+	assert.Equal(t, RequestGuardDecisionRateLimited, res3.Decision)
+	assert.Contains(t, res3.RiskTags, "second_stage_violation_cooldown")
+	assert.Equal(t, 2, stub.calls, "cooldown must block before calling Jev")
+
+	// 同一 token 的正常流式编程请求：不受 risk_only 冷却误伤
+	streamBody := `{"model":"claude-sonnet-4-6","stream":true,"messages":[{"role":"user","content":"fix bug"}]}`
+	c4 := newGuardTestContext(301, 4001, "claude-kiro", "claude-cli/2.1", "claude-code", "req-cool-4")
+	res4, rej4 := checkRequestGuardWithConfig(c4, types.RelayFormatClaude, []byte(streamBody), false, compiled, nil)
+	require.Nil(t, rej4)
+	assert.Equal(t, RequestGuardDecisionAllowWhitelist, res4.Decision)
+}
+
+func TestRequestGuardEmpty502ChannelBurstTrip(t *testing.T) {
+	setupGuardMiniRedis(t)
+	origCascade := *operation_setting.GetCascadeSetting()
+	t.Cleanup(func() {
+		*operation_setting.GetCascadeSetting() = origCascade
+		model.ResetChannelHealth(9992)
+		_, _ = operation_setting.SetRequestGuardConfig(operation_setting.DefaultRequestGuardConfig())
+	})
+
+	operation_setting.GetCascadeSetting().Enabled = true
+	operation_setting.GetCascadeSetting().CooldownSeconds = 60
+
+	cfg := operation_setting.DefaultRequestGuardConfig()
+	cfg.Empty502CountRiskOnly = true
+	cfg.Empty502ChannelWindowSeconds = 300
+	cfg.Empty502ChannelAlertThreshold = 2
+	cfg.Empty502ChannelTripThreshold = 3
+	_, err := operation_setting.SetRequestGuardConfig(cfg)
+	require.NoError(t, err)
+
+	model.ResetChannelHealth(9992)
+	// 即使是白名单/普通流式请求（不计用户级 risk_only 冷却），渠道级滑窗也必须准确计数并熔断
+	for i := 1; i <= 3; i++ {
+		c := newGuardTestContext(401, 5001, "claude-kiro", "claude-cli/2.1", "", "req-ch-502")
+		RecordEmptyCompletion502(c, 9992, "claude-sonnet-4-6")
+		if i < 3 {
+			assert.True(t, model.IsChannelHealthAvailable(9992), "channel should stay available before trip threshold (i=%d)", i)
+		}
+	}
+	assert.False(t, model.IsChannelHealthAvailable(9992), "channel must trip once empty_502 burst reaches threshold")
 }
