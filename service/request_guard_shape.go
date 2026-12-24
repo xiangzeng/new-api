@@ -55,18 +55,31 @@ type parsedGuardPayload struct {
 	ContentHash string // 完整 64 位小写 SHA-256 hex
 }
 
+func IsGeminiGenerationPath(path string) bool {
+	return (strings.HasPrefix(path, "/v1beta/models/") || strings.HasPrefix(path, "/v1/models/")) &&
+		(strings.HasSuffix(path, ":generateContent") || strings.HasSuffix(path, ":streamGenerateContent"))
+}
+
+type guardGeminiContent struct {
+	Role  string `json:"role"`
+	Parts []any  `json:"parts"`
+}
+
 type guardRawRequest struct {
-	Model              string            `json:"model"`
-	Stream             bool              `json:"stream"`
-	Messages           []guardRawMessage `json:"messages"`
-	Tools              []json.RawMessage `json:"tools"`
-	Functions          []json.RawMessage `json:"functions"`
-	System             any               `json:"system"`
-	Input              json.RawMessage   `json:"input"`
-	Instructions       string            `json:"instructions"`
-	PreviousResponseID string            `json:"previous_response_id"`
-	Conversation       json.RawMessage   `json:"conversation"`
-	Prompt             json.RawMessage   `json:"prompt"`
+	Contents               []guardGeminiContent `json:"contents"`
+	SystemInstruction      guardGeminiContent   `json:"systemInstruction"`
+	SystemInstructionSnake guardGeminiContent   `json:"system_instruction"`
+	Model                  string               `json:"model"`
+	Stream                 bool                 `json:"stream"`
+	Messages               []guardRawMessage    `json:"messages"`
+	Tools                  []json.RawMessage    `json:"tools"`
+	Functions              []json.RawMessage    `json:"functions"`
+	System                 any                  `json:"system"`
+	Input                  json.RawMessage      `json:"input"`
+	Instructions           string               `json:"instructions"`
+	PreviousResponseID     string               `json:"previous_response_id"`
+	Conversation           json.RawMessage      `json:"conversation"`
+	Prompt                 json.RawMessage      `json:"prompt"`
 }
 
 type guardRawMessage struct {
@@ -77,9 +90,9 @@ type guardRawMessage struct {
 	ToolCalls  []json.RawMessage `json:"tool_calls"`
 }
 
-// parseRequestGuardPayload 解析 Claude / OpenAI Chat / OpenAI Responses 请求体，提取画像、
+// parseRequestGuardPayload 解析 Gemini / Claude / OpenAI Chat / OpenAI Responses 请求体，提取画像、
 // 文本片段与归一化内容指纹。解析失败时返回 Parsed=false，不影响后续协议校验。
-func parseRequestGuardPayload(format types.RelayFormat, body []byte) parsedGuardPayload {
+func parseRequestGuardPayload(format types.RelayFormat, body []byte, path string) parsedGuardPayload {
 	var raw guardRawRequest
 	if len(body) == 0 || common.Unmarshal(body, &raw) != nil {
 		return parsedGuardPayload{}
@@ -92,6 +105,33 @@ func parseRequestGuardPayload(format types.RelayFormat, body []byte) parsedGuard
 		ToolsCount: len(raw.Tools) + len(raw.Functions),
 	}
 
+	if format == types.RelayFormatGemini {
+		// Gemini 的模型和流式标识来自路径，不能信任正文同名字段。
+		_, suffix, _ := strings.Cut(path, "/models/")
+		shape.Model, _, _ = strings.Cut(suffix, ":")
+		shape.Stream = strings.HasSuffix(path, ":streamGenerateContent")
+		raw.System = append(raw.SystemInstruction.Parts, raw.SystemInstructionSnake.Parts...)
+		raw.Messages = nil
+		for _, content := range raw.Contents {
+			role := content.Role
+			switch role {
+			case "":
+				role = "user"
+			case "model":
+				role = "assistant"
+			}
+			for _, part := range content.Parts {
+				block, _ := part.(map[string]any)
+				if block["functionCall"] != nil || block["functionResponse"] != nil || block["function_call"] != nil || block["function_response"] != nil {
+					shape.HasToolResult = true
+				}
+				if block["inlineData"] != nil || block["fileData"] != nil || block["inline_data"] != nil || block["file_data"] != nil {
+					shape.HasMedia = true
+				}
+			}
+			raw.Messages = append(raw.Messages, guardRawMessage{Role: role, Content: content.Parts})
+		}
+	}
 	var sysBuf, userBuf strings.Builder
 	isResponses := format == types.RelayFormatOpenAIResponses
 
@@ -165,6 +205,12 @@ func parseRequestGuardPayload(format types.RelayFormat, body []byte) parsedGuard
 		}
 	} else {
 		messages = raw.Messages
+		if format == types.RelayFormatOpenAI && len(messages) == 0 && common.GetJsonType(raw.Prompt) == "string" {
+			var text string
+			if common.Unmarshal(raw.Prompt, &text) == nil {
+				messages = []guardRawMessage{{Role: "user", Content: text}}
+			}
+		}
 	}
 
 	for _, m := range messages {
@@ -320,7 +366,7 @@ func trimUTF8Suffix(s string, maxBytes int) string {
 // BuildRequestGuardReviewInputFromBody 供离线回放工具（cmd/jev-replay）直接复用生产解析、
 // 归一化内容哈希与首尾裁剪逻辑，保证离线校准与线上请求载荷完全同构。
 func BuildRequestGuardReviewInputFromBody(format types.RelayFormat, body []byte, maxExcerptBytes int) (RequestGuardReviewInput, bool) {
-	parsed := parseRequestGuardPayload(format, body)
+	parsed := parseRequestGuardPayload(format, body, "")
 	if !parsed.Shape.Parsed {
 		return RequestGuardReviewInput{}, false
 	}

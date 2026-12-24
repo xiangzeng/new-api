@@ -641,6 +641,7 @@ type clientRoutingPolicyItem struct {
 	ChannelId             int      `json:"channel_id"`
 	Group                 string   `json:"group"`
 	Mode                  string   `json:"mode"` // off | shadow | enforce
+	BlockedRiskTags       []string `json:"blocked_risk_tags"`
 	AllowedClientProfiles []string `json:"allowed_client_profiles"`
 }
 
@@ -662,6 +663,7 @@ func cloneClientRoutingPolicyMaps(src cascadeClientRoutingPolicyMaps) cascadeCli
 		dst.ChannelPolicies[chID] = operation_setting.ChannelClientRoutingPolicy{
 			Mode:                  p.Mode,
 			AllowedClientProfiles: slices.Clone(p.AllowedClientProfiles),
+			BlockedRiskTags:       slices.Clone(p.BlockedRiskTags),
 		}
 	}
 	for g, m := range src.GroupChannelPolicies {
@@ -670,6 +672,7 @@ func cloneClientRoutingPolicyMaps(src cascadeClientRoutingPolicyMaps) cascadeCli
 			copied[chID] = operation_setting.ChannelClientRoutingPolicy{
 				Mode:                  p.Mode,
 				AllowedClientProfiles: slices.Clone(p.AllowedClientProfiles),
+				BlockedRiskTags:       slices.Clone(p.BlockedRiskTags),
 			}
 		}
 		dst.GroupChannelPolicies[g] = copied
@@ -710,7 +713,13 @@ func mergeClientRoutingPolicies(current cascadeClientRoutingPolicyMaps, items []
 			}
 		}
 
-		clearEntry := mode == operation_setting.ClientRoutingModeOff && len(allowed) == 0
+		for _, tag := range item.BlockedRiskTags {
+			if !operation_setting.IsValidRiskDetourTag(tag) {
+				return cascadeClientRoutingPolicyMaps{}, errors.New("参数错误: 非法风险标签 " + tag)
+			}
+		}
+		blocked := operation_setting.NormalizeRiskDetourTags(item.BlockedRiskTags)
+		clearEntry := mode == operation_setting.ClientRoutingModeOff && len(allowed) == 0 && len(blocked) == 0
 		if scope == "group" {
 			if clearEntry {
 				if m, ok := next.GroupChannelPolicies[group]; ok {
@@ -726,6 +735,7 @@ func mergeClientRoutingPolicies(current cascadeClientRoutingPolicyMaps, items []
 				next.GroupChannelPolicies[group][item.ChannelId] = operation_setting.ChannelClientRoutingPolicy{
 					Mode:                  mode,
 					AllowedClientProfiles: allowed,
+					BlockedRiskTags:       blocked,
 				}
 			}
 			continue
@@ -746,6 +756,7 @@ func mergeClientRoutingPolicies(current cascadeClientRoutingPolicyMaps, items []
 			next.ChannelPolicies[item.ChannelId] = operation_setting.ChannelClientRoutingPolicy{
 				Mode:                  mode,
 				AllowedClientProfiles: allowed,
+				BlockedRiskTags:       blocked,
 			}
 		}
 	}
@@ -779,17 +790,16 @@ func UpdateCascadeClientRoutingPolicy(c *gin.Context) {
 		c.JSON(http.StatusOK, gin.H{"success": false, "message": err.Error()})
 		return
 	}
-	if err := model.UpdateOption("cascade_client_routing.channel_policies", string(channelVal)); err != nil {
-		c.JSON(http.StatusOK, gin.H{"success": false, "message": err.Error()})
-		return
-	}
 
 	groupVal, err := common.Marshal(next.GroupChannelPolicies)
 	if err != nil {
 		c.JSON(http.StatusOK, gin.H{"success": false, "message": err.Error()})
 		return
 	}
-	if err := model.UpdateOption("cascade_client_routing.group_channel_policies", string(groupVal)); err != nil {
+	if err := model.UpdateOptionsBulk(map[string]string{
+		"cascade_client_routing.channel_policies":       string(channelVal),
+		"cascade_client_routing.group_channel_policies": string(groupVal),
+	}); err != nil {
 		c.JSON(http.StatusOK, gin.H{"success": false, "message": err.Error()})
 		return
 	}

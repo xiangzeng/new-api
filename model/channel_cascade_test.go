@@ -431,8 +431,8 @@ func TestSelectCascadeChannelClientRoutingEnforceSkipsAllRounds(t *testing.T) {
 	var skipped []int
 	picked = selectCascadeChannelWithOptions("codex", candidates, map[int]bool{}, 0, CascadeSelectOptions{
 		ClientProfile: operation_setting.ClientProfileOpenCode,
-		OnClientSkip: func(channelId int, shadow bool) {
-			if !shadow {
+		OnClientSkip: func(channelId int, admission operation_setting.ChannelClientAdmission) {
+			if admission.Denied() {
 				skipped = append(skipped, channelId)
 			}
 		},
@@ -477,8 +477,8 @@ func TestSelectCascadeChannelClientRoutingFallbackSwitchAndShadow(t *testing.T) 
 	var wouldSkip []int
 	picked = selectCascadeChannelWithOptions("codex", candidates, map[int]bool{}, 0, CascadeSelectOptions{
 		ClientProfile: operation_setting.ClientProfileOpenCode,
-		OnClientSkip: func(channelId int, shadow bool) {
-			if shadow {
+		OnClientSkip: func(channelId int, admission operation_setting.ChannelClientAdmission) {
+			if admission.WouldSkip() {
 				wouldSkip = append(wouldSkip, channelId)
 			}
 		},
@@ -486,4 +486,34 @@ func TestSelectCascadeChannelClientRoutingFallbackSwitchAndShadow(t *testing.T) 
 	require.NotNil(t, picked)
 	assert.Equal(t, 74, picked.Id)
 	assert.Equal(t, []int{74}, wouldSkip)
+}
+
+func TestCascadeRiskDetourAndProfileFallback(t *testing.T) {
+	resetCascadeHealthForTest(t)
+	resetChannelRpmRegistryForTest(t)
+	candidates := []*Channel{makeCascadeChannel(74, 10), makeCascadeChannel(80, 5), makeCascadeChannel(81, 1)}
+	policy := operation_setting.ChannelClientRoutingPolicy{Mode: "enforce", BlockedRiskTags: []string{"distillation"}}
+	policies := map[int]operation_setting.ChannelClientRoutingPolicy{74: policy}
+	setClientRoutingForTest(t, "enforce", true, policies)
+	opts := CascadeSelectOptions{RiskTags: []string{"distillation"}}
+	assert.Same(t, candidates[1], selectCascadeChannelWithOptions("codex", candidates, nil, 0, opts))
+	policies[80] = policy
+	assert.Same(t, candidates[2], selectCascadeChannelWithOptions("codex", candidates, nil, 0, opts))
+	assert.Nil(t, selectCascadeChannelWithOptions("codex", candidates, map[int]bool{81: true}, 0, opts))
+	opts.ClientProfile = "opencode"
+	policies[81] = operation_setting.ChannelClientRoutingPolicy{Mode: "enforce", AllowedClientProfiles: []string{"codex_cli"}}
+	assert.Same(t, candidates[2], selectCascadeChannelWithOptions("codex", candidates, nil, 0, opts))
+	policy.AllowedClientProfiles = []string{"codex_cli"}
+	policies[81] = policy
+	assert.Nil(t, selectCascadeChannelWithOptions("codex", candidates, nil, 0, opts))
+	operation_setting.GetCascadeSetting().ClientRoutingMode = "shadow"
+	var observed []string
+	opts.OnClientSkip = func(id int, a operation_setting.ChannelClientAdmission) {
+		assert.Equal(t, 74, id)
+		assert.True(t, a.WouldSkip())
+		assert.Equal(t, "risk_guard_detour", a.Reason)
+		observed = append(observed, a.MatchedRiskTags...)
+	}
+	assert.Same(t, candidates[0], selectCascadeChannelWithOptions("codex", candidates, nil, 0, opts))
+	assert.Equal(t, []string{"distillation"}, observed)
 }

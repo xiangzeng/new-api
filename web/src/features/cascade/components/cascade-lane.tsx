@@ -91,7 +91,8 @@ export function CascadeLane({
   const [routingExpanded, setRoutingExpanded] = useState(() =>
     group.channels.some(
       (ch) =>
-        (ch.client_routing_policy?.allowed_client_profiles?.length ?? 0) > 0
+        (ch.client_routing_policy?.allowed_client_profiles?.length ?? 0) > 0 ||
+        (ch.client_routing_policy?.blocked_risk_tags?.length ?? 0) > 0
     )
   )
   const [routingWindow, setRoutingWindow] = useState<ClientRoutingWindow>('1h')

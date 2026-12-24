@@ -24,7 +24,7 @@ const (
 	clientProfileMaxToolNames        = 64
 	clientProfileMaxMaskedUARunes    = 120
 
-	ClientAffinityDetourReasonProfileMismatch = "client_profile_mismatch"
+	ClientAffinityDetourReasonProfileMismatch = operation_setting.ClientProfileMismatch
 )
 
 var (
@@ -47,6 +47,7 @@ type ClientProfileResult struct {
 	FinalChannelID    int
 	Detour            bool
 	DetourReason      string
+	MatchedRiskTags   []string
 	FallbackBypass    bool
 
 	mu            sync.Mutex
@@ -64,7 +65,7 @@ func isClientProfileInspectedPath(path string) bool {
 	case "/v1/responses", "/v1/responses/compact", "/v1/chat/completions", "/v1/messages", "/v1/completions":
 		return true
 	default:
-		return false
+		return IsGeminiGenerationPath(path)
 	}
 }
 
@@ -581,7 +582,7 @@ func GetClientProfile(c *gin.Context) string {
 }
 
 // RecordClientRoutingSkip 记录选路或归属阶段跳过（或 shadow 拟跳过）的渠道。
-func RecordClientRoutingSkip(c *gin.Context, channelID int, shadow bool, detourReason string) {
+func RecordClientRoutingSkip(c *gin.Context, channelID int, shadow bool, detourReason string, tags ...string) {
 	if channelID <= 0 {
 		return
 	}
@@ -591,7 +592,15 @@ func RecordClientRoutingSkip(c *gin.Context, channelID int, shadow bool, detourR
 	}
 	res.mu.Lock()
 	defer res.mu.Unlock()
+	for _, tag := range tags {
+		if !slices.Contains(res.MatchedRiskTags, tag) {
+			res.MatchedRiskTags = append(res.MatchedRiskTags, tag)
+		}
+	}
 	if shadow {
+		if !res.Detour && detourReason == operation_setting.RiskGuardDetour {
+			res.DetourReason = detourReason
+		}
 		if !slices.Contains(res.WouldSkipChannels, channelID) {
 			res.WouldSkipChannels = append(res.WouldSkipChannels, channelID)
 		}
@@ -600,10 +609,10 @@ func RecordClientRoutingSkip(c *gin.Context, channelID int, shadow bool, detourR
 	if !slices.Contains(res.SkippedChannels, channelID) {
 		res.SkippedChannels = append(res.SkippedChannels, channelID)
 	}
-	res.Detour = true
-	if detourReason != "" && res.DetourReason == "" {
+	if !res.Detour || detourReason == operation_setting.RiskGuardDetour {
 		res.DetourReason = detourReason
 	}
+	res.Detour = true
 }
 
 // MarkClientRoutingFallbackBypass 标记因全泳道无其他可用渠道而触发的兜底放行。
@@ -657,6 +666,7 @@ func FinalizeClientRoutingSelection(c *gin.Context, group string, channelID int,
 		FinalChannelID:    channelID,
 		Detour:            res.Detour,
 		DetourReason:      res.DetourReason,
+		MatchedRiskTags:   slices.Clone(res.MatchedRiskTags),
 		FallbackBypass:    res.FallbackBypass,
 	}
 	res.mu.Unlock()
@@ -688,6 +698,9 @@ func AppendClientRoutingAdminInfo(c *gin.Context, adminInfo map[string]interface
 	}
 	if len(res.WouldSkipChannels) > 0 {
 		payload["would_skip_channels"] = slices.Clone(res.WouldSkipChannels)
+	}
+	if len(res.MatchedRiskTags) > 0 {
+		payload["matched_risk_tags"] = slices.Clone(res.MatchedRiskTags)
 	}
 	if res.DetourReason != "" {
 		payload["detour_reason"] = res.DetourReason

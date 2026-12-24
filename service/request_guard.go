@@ -23,6 +23,7 @@ import (
 	"github.com/bytedance/gopkg/util/gopool"
 	"github.com/gin-gonic/gin"
 	"github.com/go-redis/redis/v8"
+	"github.com/samber/hot"
 )
 
 const (
@@ -54,13 +55,14 @@ type RequestGuardReviewInput struct {
 
 // RequestGuardReviewVerdict 二审判定结果。
 type RequestGuardReviewVerdict struct {
-	Reviewer  string             `json:"reviewer,omitempty"`
-	Decision  string             `json:"decision,omitempty"` // allow | shadow_flag | block
-	RiskLevel string             `json:"risk_level,omitempty"`
-	Scores    map[string]float64 `json:"scores,omitempty"`
-	Cached    bool               `json:"cached,omitempty"`
-	LatencyMs int64              `json:"latency_ms,omitempty"`
-	Reason    string             `json:"reason,omitempty"`
+	Reviewer   string             `json:"reviewer,omitempty"`
+	Decision   string             `json:"decision,omitempty"` // allow | shadow_flag | block | detour
+	DetourTags []string           `json:"detour_tags,omitempty"`
+	RiskLevel  string             `json:"risk_level,omitempty"`
+	Scores     map[string]float64 `json:"scores,omitempty"`
+	Cached     bool               `json:"cached,omitempty"`
+	LatencyMs  int64              `json:"latency_ms,omitempty"`
+	Reason     string             `json:"reason,omitempty"`
 }
 
 // SecondStageReviewer 二阶段审核扩展接口（阶段 1 默认 Noop，阶段 2 接入 TypeSafe AI Jev）。
@@ -160,6 +162,7 @@ func (r *RequestGuardResult) SetSecondStage(verdict *RequestGuardReviewVerdict) 
 		return
 	}
 	copied := *verdict
+	copied.DetourTags = append([]string(nil), verdict.DetourTags...)
 	if len(verdict.Scores) > 0 {
 		copied.Scores = make(map[string]float64, len(verdict.Scores))
 		for k, v := range verdict.Scores {
@@ -190,6 +193,7 @@ func (r *RequestGuardResult) GetSecondStage() *RequestGuardReviewVerdict {
 		return nil
 	}
 	copied := *r.SecondStage
+	copied.DetourTags = append([]string(nil), r.SecondStage.DetourTags...)
 	if len(r.SecondStage.Scores) > 0 {
 		copied.Scores = make(map[string]float64, len(r.SecondStage.Scores))
 		for k, v := range r.SecondStage.Scores {
@@ -368,7 +372,11 @@ func checkRequestGuardWithConfig(
 	if bodyTooLarge {
 		parsed.Shape.BodySkipped = true
 	} else {
-		parsed = parseRequestGuardPayload(format, body)
+		path := ""
+		if c.Request != nil && c.Request.URL != nil {
+			path = c.Request.URL.Path
+		}
+		parsed = parseRequestGuardPayload(format, body, path)
 	}
 	result.Shape = parsed.Shape
 	result.fullContentHash = parsed.ContentHash
@@ -478,8 +486,9 @@ func checkRequestGuardWithConfig(
 				}, compiled.Config)
 			}
 		}
-
-		userCount, tokenCount := readRecentEmpty502Counts(c, userID, tokenID, compiled.Config.Empty502WindowSeconds)
+	}
+	userCount, tokenCount, recent := readRequestGuardHistory(c, userID, tokenID, &compiled.Config)
+	if userID > 0 {
 		result.RecentEmpty502User = userCount
 		result.RecentEmpty502Token = tokenCount
 		cooldownActive = isEmpty502CooldownActive(c, compiled.Config.Empty502CooldownPerToken, userID, tokenID)
@@ -494,10 +503,14 @@ func checkRequestGuardWithConfig(
 	}
 
 	// (3) 白名单代码助手快通（需满足可信客户端信号 + 可配安全形态 + 无近期空完成 502 告警）
-	if compiled.Config.WhitelistEnabled && !hasTag(result.RiskTags, "recent_empty_502") && !hasTag(result.RiskTags, "blacklist_hit") {
+	suspectUA := matchSubstring(uaLower, compiled.SuspectUAs)
+	if suspectUA == "" && compiled.Config.WhitelistEnabled && !hasTag(result.RiskTags, "recent_empty_502") && !hasTag(result.RiskTags, "blacklist_hit") {
 		if wlTag := matchWhitelistCodingAssistant(compiled, betaLower, uaLower, parsed.SystemText, parsed.Shape); wlTag != "" {
 			result.ClientTag = wlTag
 			result.Decision = RequestGuardDecisionAllowWhitelist
+			if recent {
+				result.addRiskTag("recent_distillation")
+			}
 			return result, nil
 		}
 	}
@@ -517,8 +530,8 @@ func checkRequestGuardWithConfig(
 			}
 		}
 	}
-	if uaTag := matchSubstring(uaLower, compiled.SuspectUAs); uaTag != "" {
-		result.ClientTag = uaTag
+	if suspectUA != "" {
+		result.ClientTag = suspectUA
 		result.addRiskTag("suspect_client_ua")
 	}
 	if group != "" && compiled.HighRiskGroupSet[strings.ToLower(group)] {
@@ -649,7 +662,12 @@ func checkRequestGuardWithConfig(
 	}
 
 	// (6) 二审扩展钩子（#372 接 TypeSafe AI Jev：支持 shadow_async / shadow_sync / enforce）
-	if shouldTriggerSecondStage(compiled, result, c, parsed) {
+	// 记忆仅参与分流，不能单独触发来源策略、冷却或重复送审。
+	triggerReview := shouldTriggerSecondStage(compiled, result, c, parsed)
+	if recent {
+		result.addRiskTag("recent_distillation")
+	}
+	if triggerReview {
 		reviewer := GetSecondStageReviewer()
 		if reviewer != nil && reviewer.Name() != "noop" {
 			sysExcerpt, userExcerpt := buildReviewExcerpts(parsed.SystemText, parsed.UserText, compiled.Config.MaxExcerptBytes)
@@ -678,6 +696,7 @@ func checkRequestGuardWithConfig(
 					reviewInput,
 					result,
 					compiled.Config.SecondStageTimeoutMs,
+					compiled.Config.SecondStageThresholdBulkDistillation,
 					recordFinding,
 					common.GetContextKeyString(c, constant.ContextKeyUserName),
 					c.GetString("token_name"),
@@ -691,6 +710,7 @@ func checkRequestGuardWithConfig(
 					if verdict.Reviewer == "" {
 						verdict.Reviewer = reviewer.Name()
 					}
+					result.applyJevDetour(verdict)
 					if verdict.Decision == "block" {
 						verdict.Decision = "shadow_flag"
 						result.addMatchedRule("second_stage:" + verdict.Reviewer)
@@ -744,6 +764,7 @@ func checkRequestGuardWithConfig(
 					if verdict.Reviewer == "" {
 						verdict.Reviewer = reviewer.Name()
 					}
+					result.applyJevDetour(verdict)
 					result.SetSecondStage(verdict)
 					if verdict.Decision == "block" {
 						result.addMatchedRule("second_stage:" + verdict.Reviewer)
@@ -801,7 +822,7 @@ func checkRequestGuardWithConfig(
 		}
 	}
 
-	if len(result.RiskTags) > 0 {
+	if result.IsRisky() {
 		logRequestGuardGrayTag(c, userID, tokenID, group, result)
 	}
 	return result, nil
@@ -1050,28 +1071,43 @@ func readEmpty502FingerprintCount(c *gin.Context, userID int, contentHash string
 	return val
 }
 
-func readRecentEmpty502Counts(c *gin.Context, userID, tokenID, windowSeconds int) (int64, int64) {
-	if !common.RedisEnabled || common.RDB == nil || windowSeconds <= 0 {
-		return 0, 0
+// 与 502 窗口一起读取令牌记忆，白名单和异步模式不额外增加 Redis 往返。
+func readRequestGuardHistory(c *gin.Context, userID, tokenID int, cfg *operation_setting.RequestGuardConfig) (userCount, tokenCount int64, recent bool) {
+	checkDistillation := tokenID > 0 && cfg.SecondStageEnabled && cfg.SecondStageMode != operation_setting.SecondStageModeOff && cfg.SecondStageThresholdBulkDistillation > 0
+	if checkDistillation {
+		_, recent, _ = recentDistillation.Get(tokenID)
+	}
+	if !common.RedisEnabled || common.RDB == nil {
+		return
 	}
 	ctx, cancel := context.WithTimeout(c.Request.Context(), 150*time.Millisecond)
 	defer cancel()
-	var userCount, tokenCount int64
+	pipe := common.RDB.Pipeline()
+	defer pipe.Close()
+	var userCmd, tokenCmd *redis.Cmd
+	var recentCmd *redis.IntCmd
 	if userID > 0 {
-		uKey := fmt.Sprintf("req_guard:empty502:u:%d", userID)
-		if v, err := requestGuardReadWindowScript.Run(ctx, common.RDB, []string{uKey}, windowSeconds).Int64(); err == nil {
-			userCount = v
-		} else {
-			requestGuardFailOpen(c, "empty502_user_read")
+		userCmd = requestGuardReadWindowScript.Eval(ctx, pipe, []string{fmt.Sprintf("req_guard:empty502:u:%d", userID)}, cfg.Empty502WindowSeconds)
+		if tokenID > 0 {
+			tokenCmd = requestGuardReadWindowScript.Eval(ctx, pipe, []string{fmt.Sprintf("req_guard:empty502:t:%d", tokenID)}, cfg.Empty502WindowSeconds)
 		}
 	}
-	if tokenID > 0 {
-		tKey := fmt.Sprintf("req_guard:empty502:t:%d", tokenID)
-		if v, err := requestGuardReadWindowScript.Run(ctx, common.RDB, []string{tKey}, windowSeconds).Int64(); err == nil {
-			tokenCount = v
-		}
+	if checkDistillation {
+		recentCmd = pipe.Exists(ctx, distillationKey(tokenID))
 	}
-	return userCount, tokenCount
+	if _, err := pipe.Exec(ctx); err != nil {
+		requestGuardFailOpen(c, "history_read")
+	}
+	if userCmd != nil {
+		userCount, _ = userCmd.Int64()
+	}
+	if tokenCmd != nil {
+		tokenCount, _ = tokenCmd.Int64()
+	}
+	if recentCmd != nil && recentCmd.Err() == nil {
+		recent = recentCmd.Val() > 0
+	}
+	return
 }
 
 // IsUpstreamEmptyCompletionError 统一识别上游空完成 502（含 Kiro-RS 返回的 502 空响应体与 OpenAI 本地检出空完成）。
@@ -1157,9 +1193,12 @@ func detectRelayFormatFromPath(path string) types.RelayFormat {
 	switch path {
 	case "/v1/messages":
 		return types.RelayFormatClaude
-	case "/v1/responses":
+	case "/v1/responses", "/v1/responses/compact":
 		return types.RelayFormatOpenAIResponses
 	default:
+		if IsGeminiGenerationPath(path) {
+			return types.RelayFormatGemini
+		}
 		return types.RelayFormatOpenAI
 	}
 }
@@ -1192,7 +1231,7 @@ func lazyExtractEvidenceFromBodyStorage(c *gin.Context, maxInspectBytes int) (sy
 	if c.Request != nil && c.Request.URL != nil {
 		path = c.Request.URL.Path
 	}
-	parsed := parseRequestGuardPayload(detectRelayFormatFromPath(path), body)
+	parsed := parseRequestGuardPayload(detectRelayFormatFromPath(path), body, path)
 	if !parsed.Shape.Parsed {
 		return "", "", "", RequestGuardShape{}, false
 	}
@@ -1450,6 +1489,61 @@ func MarkRequestGuardEmpty502RetryCapped(c *gin.Context) {
 	}
 }
 
+const distillationTTL = 15 * time.Minute
+
+var recentDistillation = hot.NewHotCache[int, bool](hot.LRU, 10000).WithTTL(distillationTTL).Build()
+
+func distillationKey(tokenID int) string {
+	return "req_guard:recent_distillation:t:" + strconv.Itoa(tokenID)
+}
+
+func rememberDistillation(tokenID int) {
+	recentDistillation.Set(tokenID, true)
+	if !common.RedisEnabled || common.RDB == nil {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 150*time.Millisecond)
+	defer cancel()
+	if err := common.RDB.Set(ctx, distillationKey(tokenID), "1", distillationTTL).Err(); err != nil {
+		requestGuardJevRedisWarn("recent_distillation_set")
+	}
+}
+
+func (r *RequestGuardResult) applyJevDetour(verdict *RequestGuardReviewVerdict) {
+	if verdict.Decision != "detour" {
+		return
+	}
+	r.addMatchedRule("second_stage:" + verdict.Reviewer)
+	for _, tag := range verdict.DetourTags {
+		r.addRiskTag(tag)
+	}
+}
+
+// GetRequestGuardDetourTags 仅映射准入枚举。异步二审回填的 shadow_flag 不影响本次请求和重试。
+func GetRequestGuardDetourTags(c *gin.Context) []string {
+	r := GetRequestGuardResult(c)
+	if r == nil {
+		return nil
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	var tags []string
+	for _, tag := range r.RiskTags {
+		switch tag {
+		case "non_stream_single_turn_no_tools":
+			tag = operation_setting.RiskShape
+		case "suspect_client_ua":
+			tag = operation_setting.RiskSuspectUA
+		case "recent_distillation":
+			tag = operation_setting.RiskDistillation
+		}
+		if operation_setting.IsValidRiskDetourTag(tag) && !hasTag(tags, tag) {
+			tags = append(tags, tag)
+		}
+	}
+	return tags
+}
+
 func GetRequestGuardResult(c *gin.Context) *RequestGuardResult {
 	if c == nil {
 		return nil
@@ -1504,6 +1598,8 @@ func buildRequestGuardError(c *gin.Context, format types.RelayFormat, statusCode
 }
 
 func logRequestGuardGrayTag(c *gin.Context, userID, tokenID int, group string, res *RequestGuardResult) {
+	res.mu.Lock()
+	defer res.mu.Unlock()
 	payload := map[string]any{
 		"rule":         usageanomaly.RuleRequestGuard,
 		"decision":     res.Decision,
@@ -1646,7 +1742,7 @@ func hasTag(tags []string, target string) bool {
 
 func hasNonEmpty502RiskShape(tags []string) bool {
 	for _, t := range tags {
-		if t != "recent_empty_502" && t != "empty_502_triggered" {
+		if t != "recent_empty_502" && t != "empty_502_triggered" && t != "recent_distillation" {
 			return true
 		}
 	}
@@ -1843,6 +1939,7 @@ func dispatchSecondStageShadowAsync(
 	input RequestGuardReviewInput,
 	result *RequestGuardResult,
 	timeoutMs int,
+	distillationThreshold float64,
 	recordFinding func(usageanomaly.Finding),
 	username string,
 	tokenName string,
@@ -1899,7 +1996,10 @@ func dispatchSecondStageShadowAsync(
 		if verdict.Reviewer == "" {
 			verdict.Reviewer = reviewer.Name()
 		}
-		if verdict.Decision == "block" {
+		if input.TokenID > 0 && distillationThreshold > 0 && !input.Shape.IsSafeCodingShape() && verdict.Scores[JevQuestionBulkDistillation] >= distillationThreshold {
+			rememberDistillation(input.TokenID)
+		}
+		if verdict.Decision == "block" || verdict.Decision == "detour" {
 			verdict.Decision = "shadow_flag"
 		}
 		result.mu.Lock()

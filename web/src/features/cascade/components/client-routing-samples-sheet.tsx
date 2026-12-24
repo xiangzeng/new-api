@@ -37,6 +37,7 @@ import { cn } from '@/lib/utils'
 import { getCascadeClientRoutingStats } from '../api'
 import {
   CLIENT_PROFILE_LIST,
+  RISK_TAG_LABELS,
   getClientProfileMeta,
 } from '../lib/client-profiles'
 import type { CascadeChannel, ClientRoutingWindow } from '../types'
@@ -225,7 +226,9 @@ export function ClientRoutingSamplesSheet({
                       </span>
                     </div>
                     {isEnforceDetour && (
-                      <Badge variant='default'>{t('Detoured')}</Badge>
+                      <Badge variant='default'>
+                        {sample.final_channel_id ? t('Detoured') : t('No available channel')}
+                      </Badge>
                     )}
                     {isShadowDetour && (
                       <Badge
@@ -240,6 +243,15 @@ export function ClientRoutingSamplesSheet({
                     )}
                   </div>
 
+                  {!!sample.matched_risk_tags?.length && (
+                    <div className='flex flex-wrap items-center gap-1'>
+                      {sample.matched_risk_tags.map((tag) => (
+                        <Badge key={tag} variant='outline'>
+                          {t(RISK_TAG_LABELS[tag] ?? tag)}
+                        </Badge>
+                      ))}
+                    </div>
+                  )}
                   <div className='text-muted-foreground font-mono text-[11px]'>
                     {sample.request_path}
                     {sample.model ? ` · ${sample.model}` : ''}

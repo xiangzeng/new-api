@@ -57,6 +57,20 @@ func Distribute() func(c *gin.Context) {
 				abortWithOpenAiMessage(c, http.StatusForbidden, i18n.T(c, i18n.MsgDistributorChannelDisabled, map[string]any{"Detail": detail}))
 				return
 			}
+			// 管理员指定渠道时没有后续候选，仍须遵守该渠道的风险拒收策略。
+			if tags := service.GetRequestGuardDetourTags(c); service.CascadeEnabled() && len(tags) > 0 {
+				group := common.GetContextKeyString(c, constant.ContextKeyUsingGroup)
+				admission := operation_setting.EvaluateChannelClientAdmission(group, channel.Id, "", tags)
+				if admission.Reason == operation_setting.RiskGuardDetour {
+					service.RecordClientRoutingSkip(c, channel.Id, admission.WouldSkip(), admission.Reason, admission.MatchedRiskTags...)
+					if admission.Denied() {
+						service.FinalizeClientRoutingSelection(c, group, 0, modelRequest.Model)
+						abortWithOpenAiMessage(c, http.StatusForbidden, i18n.T(c, i18n.MsgDistributorRiskRejected), operation_setting.RiskGuardDetour)
+						return
+					}
+					service.FinalizeClientRoutingSelection(c, group, channel.Id, modelRequest.Model)
+				}
+			}
 		} else {
 			// Select a channel for the user
 			// check token model mapping
@@ -165,18 +179,19 @@ func Distribute() func(c *gin.Context) {
 					} else if modelUnsupported {
 						detourReason = "model_unsupported"
 					} else if preferredGroup != "" && service.CascadeEnabled() {
-						if !model.IsChannelHealthAvailable(preferred.Id) {
+						admission := operation_setting.EvaluateChannelClientAdmission(preferredGroup, preferred.Id, service.GetClientProfile(c), service.GetRequestGuardDetourTags(c))
+						if admission.Denied() {
+							detourReason = admission.Reason
+							service.RecordClientRoutingSkip(c, preferred.Id, false, detourReason, admission.MatchedRiskTags...)
+						} else if !model.IsChannelHealthAvailable(preferred.Id) {
 							detourReason = "tripped"
 						} else if model.IsChannelOverDailyQuota(preferred.Id) {
 							detourReason = "over_daily_quota"
 						} else if service.IsChannelAffinityCapacitySkipped(c, preferred.Id) {
 							detourReason = "capacity_exceeded"
-						} else if allowed, wouldSkip, _ := operation_setting.EvaluateChannelClientAdmission(preferredGroup, preferred.Id, service.GetClientProfile(c)); !allowed {
-							detourReason = service.ClientAffinityDetourReasonProfileMismatch
-							service.RecordClientRoutingSkip(c, preferred.Id, false, detourReason)
 						} else {
-							if wouldSkip {
-								service.RecordClientRoutingSkip(c, preferred.Id, true, "")
+							if admission.WouldSkip() {
+								service.RecordClientRoutingSkip(c, preferred.Id, true, admission.Reason, admission.MatchedRiskTags...)
 							}
 							if service.ChannelAffinityHomeModeEnabled() {
 								if model.IsChannelOverWatermarkRatio(preferredGroup, preferred.Id, service.GetChannelAffinityHomeHardWatermarkRatio()) {
@@ -215,13 +230,14 @@ func Distribute() func(c *gin.Context) {
 				}
 
 				if channel == nil {
-					channel, selectGroup, err = service.CacheGetRandomSatisfiedChannel(&service.RetryParam{
+					selection := &service.RetryParam{
 						Ctx:         c,
 						ModelName:   modelRequest.Model,
 						TokenGroup:  usingGroup,
 						RequestPath: c.Request.URL.Path,
 						Retry:       common.GetPointer(0),
-					})
+					}
+					channel, selectGroup, err = service.CacheGetRandomSatisfiedChannel(selection)
 					if err != nil {
 						showGroup := usingGroup
 						if usingGroup == "auto" {
@@ -239,6 +255,10 @@ func Distribute() func(c *gin.Context) {
 					}
 					if channel == nil {
 						service.FinalizeClientRoutingSelection(c, selectGroup, 0, modelRequest.Model)
+						if selection.RiskRejected {
+							abortWithOpenAiMessage(c, http.StatusForbidden, i18n.T(c, i18n.MsgDistributorRiskRejected), operation_setting.RiskGuardDetour)
+							return
+						}
 						showGroup := usingGroup
 						if usingGroup == "auto" && selectGroup != "" {
 							showGroup = fmt.Sprintf("auto(%s)", selectGroup)

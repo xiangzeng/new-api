@@ -552,7 +552,7 @@ export function GuardOverviewPanel({
           </div>
           <p className='text-muted-foreground text-xs leading-relaxed'>
             {t(
-              'Uses AI to catch jailbreaks, explicit NSFW, high-risk abuse, and bulk scraping. Trial Run is recommended for 1–2 days before switching to Full Blocking.'
+              'Review detection results before enforcing the actions configured for each risk.'
             )}
           </p>
           <div className='mt-auto flex flex-wrap items-center gap-1.5 pt-1'>
@@ -711,11 +711,11 @@ export function GuardOverviewPanel({
           <AlertDialogHeader>
             <AlertDialogTitle className='flex items-center gap-2'>
               <ShieldAlert className='text-destructive size-5' />
-              {t('Switch AI Review to Full Blocking?')}
+              {t('Enforce AI review actions?')}
             </AlertDialogTitle>
             <AlertDialogDescription>
               {t(
-                'In Full Blocking mode, requests exceeding AI limits will be immediately rejected (HTTP 403, unbilled). Please confirm the AI connection is healthy and trial results look accurate.'
+                'Check review results and channel rules first. Block returns 403 without charge. Detour tags requests for channel selection.'
               )}
             </AlertDialogDescription>
           </AlertDialogHeader>
@@ -728,7 +728,7 @@ export function GuardOverviewPanel({
                 applySecondStageMode('enforce')
               }}
             >
-              {t('Confirm Full Blocking')}
+              {t('Enforce review actions')}
             </AlertDialogAction>
           </AlertDialogFooter>
         </AlertDialogContent>

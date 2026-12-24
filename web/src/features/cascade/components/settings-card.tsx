@@ -319,7 +319,7 @@ export function CascadeSettingsCard({
               }
             />
             <Label htmlFor='cascade-client-routing-fallback'>
-              {t('Fallback to restricted channels when lane is empty')}
+              {t('Allow profile fallback when the lane is empty. Risk exclusions still apply.')}
             </Label>
           </div>
         </div>

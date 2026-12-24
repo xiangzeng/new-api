@@ -137,27 +137,28 @@ function ClientPolicyBadge({
   policy?: EffectiveChannelClientRoutingPolicy
 }) {
   const { t } = useTranslation()
-  if (!policy || policy.mode === 'off' || policy.allowed_client_profiles.length === 0) {
-    return null
+  if (!policy || policy.mode === 'off') return null
+  const profiles = policy.allowed_client_profiles
+  const riskCount = policy.blocked_risk_tags?.length ?? 0
+  const labels: string[] = []
+  if (profiles.length) {
+    const first = t(getClientProfileMeta(profiles[0]).shortKey)
+    const label = profiles.length > 1 ? `${first} +${profiles.length - 1}` : first
+    labels.push(t('Only {{label}}', { label }))
   }
-  const first = getClientProfileMeta(policy.allowed_client_profiles[0])
-  const extra = policy.allowed_client_profiles.length - 1
-  const shortLabel =
-    extra > 0 ? `${t(first.shortKey)} +${extra}` : t(first.shortKey)
-
-  if (policy.mode === 'enforce') {
-    return (
-      <Badge variant='default' className='h-5 px-1.5 text-[10px]'>
-        {t('Only {{label}}', { label: shortLabel })}
-      </Badge>
-    )
-  }
+  if (riskCount) labels.push(t('Reject {{total}} risks', { total: riskCount }))
+  if (!labels.length) return null
+  const shadow = policy.mode === 'shadow'
+  const label = labels.join(' · ')
   return (
     <Badge
-      variant='outline'
-      className='h-5 border-dashed border-amber-500/60 px-1.5 text-[10px] text-amber-700 dark:text-amber-300'
+      variant={shadow ? 'outline' : 'default'}
+      className={cn(
+        'h-auto max-w-full whitespace-normal px-1.5 py-0.5 text-[10px]',
+        shadow && 'border-dashed border-amber-500/60 text-amber-700 dark:text-amber-300'
+      )}
     >
-      {t('Observe {{label}}', { label: shortLabel })}
+      {shadow ? t('Observe {{label}}', { label }) : label}
     </Badge>
   )
 }
@@ -169,7 +170,7 @@ function ClientPurityStrip({ channel }: { channel: CascadeChannel }) {
   const hasPolicy =
     policy &&
     policy.mode !== 'off' &&
-    policy.allowed_client_profiles.length > 0
+    (policy.allowed_client_profiles.length > 0 || !!policy.blocked_risk_tags?.length)
   if (!stats && !hasPolicy) return null
 
   const total = stats?.total ?? 0
@@ -202,7 +203,7 @@ function ClientPurityStrip({ channel }: { channel: CascadeChannel }) {
     rightText = `${t('Detoured')} ${formatPercent(detoured / (total + detoured))}`
   } else if (policy?.mode === 'shadow' && shadowDetoured > 0) {
     rightText = `${t('Would detour')} ${formatPercent(shadowDetoured / total)}`
-  } else if (hasPolicy) {
+  } else if (hasPolicy && policy.allowed_client_profiles.length > 0) {
     const allowedSet = new Set(policy.allowed_client_profiles)
     const pureCount = nonZero
       .filter((item) => allowedSet.has(item.meta.key))

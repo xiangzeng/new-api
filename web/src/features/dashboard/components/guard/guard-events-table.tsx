@@ -307,6 +307,9 @@ export function GuardEventsTable({
     if (ev.decision === 'rate_limited') {
       return <Badge variant='destructive'>{t('Rate limited')}</Badge>
     }
+    if (ev.second_stage?.decision === 'detour') {
+      return <Badge variant='warning'>{t('Tagged for routing')}</Badge>
+    }
     if (ev.second_stage?.decision === 'shadow_flag') {
       return <Badge variant='warning'>{t('AI High-Risk (Unblocked)')}</Badge>
     }

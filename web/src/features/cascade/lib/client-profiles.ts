@@ -16,7 +16,16 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 
 For commercial licensing, please contact support@quantumnous.com
 */
-import type { ClientProfile } from '../types'
+import type { ClientProfile, RiskDetourTag } from '../types'
+
+export const RISK_TAG_LABELS: Record<RiskDetourTag, string> = {
+  distillation: 'Bulk Distillation',
+  risk_shape: 'Single turn without streaming or tools',
+  suspect_ua: 'Suspicious client / Tavern',
+  jailbreak: 'Jailbreak',
+  explicit_nsfw: 'Explicit content',
+  high_risk_abuse: 'High-risk misuse',
+}
 
 export type ClientProfileMeta = {
   key: ClientProfile

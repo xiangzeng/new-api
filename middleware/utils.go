@@ -10,6 +10,7 @@ import (
 	"github.com/QuantumNous/new-api/logger"
 	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/relaykit/types"
+	"github.com/QuantumNous/new-api/service"
 	"github.com/gin-gonic/gin"
 )
 
@@ -84,6 +85,12 @@ func recordPreRelayErrorLog(c *gin.Context, statusCode int, message string, erro
 		"error_code":            errorCode,
 		"status_code":           statusCode,
 		"rejected_before_relay": true,
+	}
+	adminInfo := map[string]any{}
+	service.AppendClientRoutingAdminInfo(c, adminInfo)
+	service.AppendChannelAffinityAdminInfo(c, adminInfo)
+	if len(adminInfo) > 0 {
+		other["admin_info"] = adminInfo
 	}
 	content := fmt.Sprintf("status_code=%d, %s", statusCode, message)
 	if err := model.RecordErrorLog(c, userId, 0, modelName, c.GetString("token_name"), content, c.GetInt("token_id"), 0, false, group, other); err != nil {

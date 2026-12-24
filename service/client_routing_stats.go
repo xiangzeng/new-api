@@ -35,26 +35,28 @@ type ClientRoutingStatsInput struct {
 	FinalChannelID    int
 	Detour            bool
 	DetourReason      string
+	MatchedRiskTags   []string
 	FallbackBypass    bool
 }
 
 // ClientRoutingSample 脱敏后的抽样明细记录（内存环形缓冲区）。
 type ClientRoutingSample struct {
-	Timestamp         int64  `json:"timestamp"`
-	RequestID         string `json:"request_id,omitempty"`
-	Group             string `json:"group"`
-	Model             string `json:"model,omitempty"`
-	RequestPath       string `json:"request_path"`
-	MaskedUA          string `json:"masked_ua"`
-	ClientProfile     string `json:"client_profile"`
-	MatchedRule       string `json:"matched_rule"`
-	Mode              string `json:"mode"`
-	SkippedChannels   []int  `json:"skipped_channels,omitempty"`
-	WouldSkipChannels []int  `json:"would_skip_channels,omitempty"`
-	FinalChannelID    int    `json:"final_channel_id"`
-	Detour            bool   `json:"detour"`
-	DetourReason      string `json:"detour_reason,omitempty"`
-	FallbackBypass    bool   `json:"fallback_bypass,omitempty"`
+	Timestamp         int64    `json:"timestamp"`
+	RequestID         string   `json:"request_id,omitempty"`
+	Group             string   `json:"group"`
+	Model             string   `json:"model,omitempty"`
+	RequestPath       string   `json:"request_path"`
+	MaskedUA          string   `json:"masked_ua"`
+	ClientProfile     string   `json:"client_profile"`
+	MatchedRule       string   `json:"matched_rule"`
+	Mode              string   `json:"mode"`
+	SkippedChannels   []int    `json:"skipped_channels,omitempty"`
+	WouldSkipChannels []int    `json:"would_skip_channels,omitempty"`
+	FinalChannelID    int      `json:"final_channel_id"`
+	Detour            bool     `json:"detour"`
+	MatchedRiskTags   []string `json:"matched_risk_tags,omitempty"`
+	DetourReason      string   `json:"detour_reason,omitempty"`
+	FallbackBypass    bool     `json:"fallback_bypass,omitempty"`
 }
 
 type channelProfileCounter struct {
@@ -226,6 +228,7 @@ func RecordClientRoutingStats(in ClientRoutingStatsInput) {
 		FinalChannelID:    in.FinalChannelID,
 		Detour:            in.Detour,
 		DetourReason:      in.DetourReason,
+		MatchedRiskTags:   slices.Clone(in.MatchedRiskTags),
 		FallbackBypass:    in.FallbackBypass,
 	}
 	s.samples[s.sampleHead] = sample
@@ -329,21 +332,21 @@ type ClientRoutingProfileFlowRow struct {
 
 // ClientRoutingGroupStats 分组维度的分流汇总。
 type ClientRoutingGroupStats struct {
-	Group               string                                  `json:"group"`
-	TotalRequests       int64                                   `json:"total_requests"`
-	TotalDetoured       int64                                   `json:"total_detoured"`
-	TotalShadowDetoured int64                                   `json:"total_shadow_detoured"`
-	Channels            map[int]*ChannelClientProfileSummary    `json:"channels"`
-	Flows               []ClientRoutingProfileFlowRow           `json:"flows"`
+	Group               string                               `json:"group"`
+	TotalRequests       int64                                `json:"total_requests"`
+	TotalDetoured       int64                                `json:"total_detoured"`
+	TotalShadowDetoured int64                                `json:"total_shadow_detoured"`
+	Channels            map[int]*ChannelClientProfileSummary `json:"channels"`
+	Flows               []ClientRoutingProfileFlowRow        `json:"flows"`
 }
 
 // ClientRoutingStatsResponse GET /api/cascade/client_routing_stats 返回体。
 type ClientRoutingStatsResponse struct {
-	Window     string                             `json:"window"`
-	NodeScope  string                             `json:"node_scope"`
-	GlobalMode string                             `json:"global_mode"`
+	Window     string                              `json:"window"`
+	NodeScope  string                              `json:"node_scope"`
+	GlobalMode string                              `json:"global_mode"`
 	Groups     map[string]*ClientRoutingGroupStats `json:"groups"`
-	Samples    []ClientRoutingSample              `json:"samples"`
+	Samples    []ClientRoutingSample               `json:"samples"`
 }
 
 // GetClientRoutingStats 聚合指定窗口下的分流统计与脱敏抽样明细。
@@ -507,6 +510,7 @@ func getClientRoutingStatsAt(query ClientRoutingStatsQuery, now time.Time) Clien
 		if query.OnlyDetour && !item.Detour && len(item.SkippedChannels) == 0 && len(item.WouldSkipChannels) == 0 {
 			continue
 		}
+		item.MatchedRiskTags = slices.Clone(item.MatchedRiskTags)
 		item.SkippedChannels = slices.Clone(item.SkippedChannels)
 		item.WouldSkipChannels = slices.Clone(item.WouldSkipChannels)
 		samples = append(samples, item)

@@ -135,6 +135,7 @@ export function GuardConfigPanel({
   const queryClient = useQueryClient()
   const [subTab, setSubTab] = useState<ConfigSubTab>('jev')
   const [draft, setDraft] = useState<RequestGuardConfig | null>(null)
+  const [peerIds, setPeerIds] = useState<string[]>([])
   const [policyIds, setPolicyIds] = useState<string[]>([])
   const [providerDrafts, setProviderDrafts] = useState<JevProviderDraft[]>([])
   const [providersDirty, setProvidersDirty] = useState(false)
@@ -159,6 +160,7 @@ export function GuardConfigPanel({
   const syncDraftWithKeys = (cfg: RequestGuardConfig) => {
     const cloned = structuredClone(cfg)
     setDraft(cloned)
+    setPeerIds((cloned.second_stage_evidence_peer_nodes ?? []).map(() => crypto.randomUUID()))
     setPolicyIds(
       cloned.source_policies.map((_, i) => `pol-${Date.now()}-${i}`)
     )
@@ -805,6 +807,7 @@ export function GuardConfigPanel({
                       }
                       onClick={() => {
                         const prev = draft.second_stage_evidence_peer_nodes ?? []
+                        setPeerIds((ids) => [...ids, crypto.randomUUID()])
                         patch('second_stage_evidence_peer_nodes', [
                           ...prev,
                           { node_prefix: '', base_url: '' },
@@ -827,7 +830,7 @@ export function GuardConfigPanel({
                     {(draft.second_stage_evidence_peer_nodes ?? []).map(
                       (peer, idx) => (
                         <div
-                          key={`${idx}-${peer.node_prefix}`}
+                          key={peerIds[idx]}
                           className='flex items-center gap-1.5'
                         >
                           <Input
@@ -874,6 +877,7 @@ export function GuardConfigPanel({
                                 const next = (
                                   draft.second_stage_evidence_peer_nodes ?? []
                                 ).filter((_, i) => i !== idx)
+                                setPeerIds((ids) => ids.filter((_, i) => i !== idx))
                                 patch('second_stage_evidence_peer_nodes', next)
                               }}
                             >
@@ -1410,19 +1414,38 @@ export function GuardConfigPanel({
               )}
             </div>
 
+            <p className='text-muted-foreground text-xs'>
+              {t('Blocking takes priority. Detours require channel risk rules. Async review remembers distillation for this token for 15 minutes.')}
+            </p>
             <div className='space-y-4'>
               {REQUEST_GUARD_DIMENSIONS.map((dim) => {
                 const value = draft[dim.configField]
                 return (
                   <div key={dim.key} className='space-y-1.5'>
-                    <div className='flex items-center justify-between gap-2'>
+                    <div className='flex flex-wrap items-center justify-between gap-2'>
                       <Label className='text-xs font-medium'>
                         {t(dim.labelKey)}
                         <span className='text-muted-foreground ml-1.5 font-mono text-[11px]'>
                           ({dim.key})
                         </span>
                       </Label>
-                      <div className='flex items-center gap-2'>
+                      <div className='flex flex-wrap items-center gap-2'>
+                        <NativeSelect
+                          size='sm'
+                          aria-label={t('Action for {{risk}}', { risk: t(dim.labelKey) })}
+                          disabled={!canEdit || value === 0}
+                          value={draft[dim.actionField] ?? 'block'}
+                          onChange={(event) =>
+                            patch(dim.actionField, event.target.value === 'detour' ? 'detour' : 'block')
+                          }
+                        >
+                          <NativeSelectOption value='block'>
+                            {t('Block (403)')}
+                          </NativeSelectOption>
+                          <NativeSelectOption value='detour'>
+                            {t('Tag and route externally')}
+                          </NativeSelectOption>
+                        </NativeSelect>
                         <Badge
                           variant={value === 0 ? 'outline' : 'secondary'}
                           className='font-mono text-xs tabular-nums'

@@ -358,22 +358,42 @@
 
 ### 2.13 客户端画像分流（`service/client_profile.go` + `service/client_routing_stats.go`）
 
-用于保护自建 OAuth 号池（如 `#74 cpa-自建号池`），仅放行真 Codex CLI 或管理员勾选的 Coding Agent，其余杂项流量平滑绕行至泳道后续商业渠道，不拆分组、不拒请求、不计故障、不触发熔断。
+用于保护自建 OAuth 号池（如 `#74 cpa-自建号池`），仅放行真 Codex CLI 或管理员勾选的 Coding Agent，不匹配流量按编排顺序绕行至可接收的渠道。跳过本身不消耗渠道 RPM、不计故障、不触发熔断。
 
-- **入口识别**：`middleware.ClientProfile()` 挂载在 `RequestGuard`、`AntiDistill` 之后、`Distribute` 之前，覆盖 `/v1/responses`、`/v1/responses/compact`、`/v1/chat/completions`、`/v1/messages`、`/v1/completions`。先走 Header 快速路径（`Originator`、`X-Codex-*`、`User-Agent`、`Anthropic-Beta`、`X-Title`、`HTTP-Referer`），未命中或自定义规则需要时再无损复用 `common.GetBodyStorage(c)` 提取 `instructions / system / tools`（超 256KB 或落盘 Body 安全退回 Header，严格 `Seek(0)` 还原）。
+- **入口识别**：`middleware.ClientProfile()` 挂载在 `RequestGuard`、`AntiDistill` 之后、`Distribute` 之前，覆盖 `/v1/responses`、`/v1/responses/compact`、`/v1/chat/completions`、`/v1/messages`、`/v1/completions` 和 Gemini 原生 `/v1[beta]/models/...` 的 `generateContent`、`streamGenerateContent`。先走 Header 快速路径（`Originator`、`X-Codex-*`、`User-Agent`、`Anthropic-Beta`、`X-Title`、`HTTP-Referer`），未命中或自定义规则需要时再无损复用 `common.GetBodyStorage(c)` 提取 `instructions / system / tools`（超 256KB 或落盘 Body 安全退回 Header，严格 `Seek(0)` 还原）。
 - **画像枚举**：`codex_cli`、`claude_code`、`opencode`、`cursor_cline`、`chat_client`、`script_unknown`。
 - **热配置**：
   - `cascade_setting.client_routing_mode`：`off` / `shadow` / `enforce`（全局上限裁剪，默认 `off`）。
-  - `cascade_setting.client_routing_fallback_on_empty`：全泳道无其他可用渠道时是否兜底放行进受限渠道（默认 `false` 严格保护号池）。
+  - `cascade_setting.client_routing_fallback_on_empty`：全泳道无其他可用渠道时是否放宽画像限制（默认 `false`）。任何情况下都不放宽风险拒收。
   - `cascade_client_routing`：维护 `channel_policies`（渠道级默认）、`group_channel_policies`（分组覆盖，优先于渠道级）与 `custom_rules`（优先于内置规则）。
 - **选路与归属联动**：
   - 级联选路三轮（正常 / 打满 / 熔断兜底）统一跳过 `enforce` 不匹配渠道；`shadow` 仅记录 `would_skip_channels`。
   - 归属模式（`home_mode`）下不匹配触发 `detour_reason=client_profile_mismatch`，**临时绕行但不清除归属**，用户切回真 Codex CLI 时自动回归原渠道。
-  - 请求日志 `admin_info.client_routing` 留痕 `client_profile`、`matched_rule`、`mode`、`skipped_channels`、`would_skip_channels`、`final_channel_id`、`detour`、`detour_reason`、`fallback_bypass`。
+  - 请求日志 `admin_info.client_routing` 留痕 `client_profile`、`matched_rule`、`mode`、`skipped_channels`、`would_skip_channels`、`final_channel_id`、`detour`、`detour_reason`、`matched_risk_tags`、`fallback_bypass`。
 - **统计与看板**：
   - 单节点内存滚动窗口（近 `15m` / `1h` / `today`）与近 300 条脱敏抽样缓冲（严禁记录正文与 API Key）。
   - `GET /api/cascade/client_routing_stats`、`POST /api/cascade/client_routing_policy`（均受 `AdminAuth` 保护）；`GET /api/cascade/overview` 附带渠道生效策略与近 1h 画像构成。
   - 编排页采用方案 A：渠道卡片准入徽章 + 迷你流量构成堆叠条、泳道内嵌「分流概览」紧凑流向矩阵、卡片 `...` 菜单快捷策略弹窗及右侧脱敏抽样抽屉。
+
+### 2.14 按请求风险绕行
+
+在「渠道编排 → 客户端准入」给自建 Kiro、#74、自建 Gemini 等渠道勾选拒收风险。按渠道 ID 保存，分组覆盖整条渠道默认策略。渠道名称不参与判断。外接渠道的 `blocked_risk_tags` 留空即接受全部风险，已有画像限制仍生效。
+
+| 风险标签 | 来源 |
+|---|---|
+| `risk_shape` | 初筛命中单轮、非流式、无工具，沿用开关和最小字符数 |
+| `suspect_ua` | 命中可疑 UA 列表，如 SillyTavern、TavernAI、OpenCode、WorkBuddy |
+| `distillation` | 同步 Jev 蒸馏绕行，或同令牌最近 15 分钟的异步蒸馏命中 |
+| `jailbreak` / `explicit_nsfw` / `high_risk_abuse` | 同步 Jev 破甲、色情或高危滥用命中且动作选为 `detour` |
+
+**判定顺序**
+
+1. 入口沿用豁免、黑名单、冷却、来源策略和二审触发条件。安全编程形态沿用蒸馏阈值豁免。白名单快通跳过 Jev，仍读取令牌记忆。新配置默认包含 `codex_cli_rs/`，已有自定义前缀列表需手动补入。
+2. 在「请求风控 → Jev 与阈值」为每个维度选择动作。配置键为 `second_stage_action_` 加 `jailbreak`、`explicit_nsfw`、`high_risk_abuse` 或 `bulk_distillation`。阈值 0 关闭该维度。默认 `block` 在同步执行且入口 enforce 时返回 403。多维命中以拦截为先，独立的 risk_level 拦截仍有效。同步 `detour` 只打标，由渠道准入决定落点。
+3. `shadow_async` 的当次请求只使用初筛标签和已有记忆。异步蒸馏达到阈值会刷新令牌的 `recent_distillation`，有效期 15 分钟，读取不续期。仅有记忆不触发新的二审。记忆使用本节点 Redis，Redis 不可用时回退进程内存。香港和美国各用独立 Redis，记忆不跨节点。
+4. 开启级联并先将全局 `client_routing_mode` 设置为 `shadow`。检查两节点抽样的 `would_skip_channels` 和 `matched_risk_tags`，确认无误伤和有可承接渠道后再切 `enforce`。渠道自身也须为 `enforce` 才会实际绕行。入口 Jev 的同步拦截独立于编排观测模式。
+
+例如自建渠道拒收全部六类，外接 A 只拒收蒸馏，外接 B 留空。命中蒸馏时跳过前两者，交给 B。若 B 也拒收，且没有其他可用候选，入口在转发和预扣费前返回 403，抽样记录 `final_channel_id=0`。纯模型无候选仍按原有 503 处理。归属渠道拒收时，`home_mode` 记录 `detour_reason=risk_guard_detour`，下一条符合条件的请求仍优先回原归属。
 
 ## 3. 边界与已知限制
 

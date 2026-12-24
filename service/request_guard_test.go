@@ -7,6 +7,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
@@ -529,4 +530,112 @@ func TestRequestGuardEmpty502ChannelBurstTrip(t *testing.T) {
 		}
 	}
 	assert.False(t, model.IsChannelHealthAvailable(9992), "channel must trip once empty_502 burst reaches threshold")
+}
+
+func TestJevDimensionActionsAndRouting(t *testing.T) {
+	prev := GetSecondStageReviewer()
+	t.Cleanup(func() { WaitRequestGuardAsyncForTest(); RegisterSecondStageReviewer(prev) })
+	cfg := operation_setting.DefaultRequestGuardConfig()
+	cfg.SecondStageEnabled = true
+	cfg.SecondStageMode = "enforce"
+	cfg.SecondStageViolationCooldownEnabled = false
+	body := []byte(`{"model":"claude-test","messages":[{"role":"user","content":"test"}]}`)
+	for _, tc := range []struct {
+		key, tag string
+		action   *string
+	}{
+		{JevQuestionJailbreak, "jailbreak", &cfg.SecondStageActionJailbreak},
+		{JevQuestionExplicitNSFW, "explicit_nsfw", &cfg.SecondStageActionExplicitNSFW},
+		{JevQuestionHighRiskAbuse, "high_risk_abuse", &cfg.SecondStageActionHighRiskAbuse},
+		{JevQuestionBulkDistillation, "distillation", &cfg.SecondStageActionBulkDistillation},
+	} {
+		t.Run(tc.key, func(t *testing.T) {
+			require.Equal(t, "block", *tc.action)
+			*tc.action = "ignore"
+			_, err := operation_setting.CompileRequestGuardConfig(cfg)
+			require.Error(t, err)
+			for _, action := range []string{"block", "detour"} {
+				*tc.action = action
+				compiled, err := operation_setting.CompileRequestGuardConfig(cfg)
+				require.NoError(t, err)
+				verdict := EvaluateJevVerdict(&JevRawScores{Scores: map[string]float64{tc.key: 0.85}}, compiled.Config, true, 0)
+				RegisterSecondStageReviewer(&stubSecondStageReviewer{name: "jev", verdict: verdict})
+				c := newGuardTestContext(1, 201, "default", "SillyTavern", "", "")
+				res, rej := checkRequestGuardWithConfig(c, types.RelayFormatClaude, body, false, compiled, nil)
+				if action == "block" {
+					require.NotNil(t, rej)
+					assert.Equal(t, 403, rej.StatusCode)
+				} else {
+					require.Nil(t, rej)
+					assert.Equal(t, "detour", res.GetSecondStage().Decision)
+					assert.ElementsMatch(t, []string{"risk_shape", "suspect_ua", tc.tag}, GetRequestGuardDetourTags(c))
+				}
+			}
+		})
+	}
+	raw := &JevRawScores{Scores: map[string]float64{JevQuestionJailbreak: 0.9, JevQuestionBulkDistillation: 0.93}}
+	assert.ElementsMatch(t, []string{"jailbreak", "distillation"}, EvaluateJevVerdict(raw, cfg, false, 0).DetourTags)
+	cfg.SecondStageActionJailbreak = "block"
+	assert.Equal(t, "block", EvaluateJevVerdict(raw, cfg, false, 0).Decision)
+	cfg.SecondStageThresholdJailbreak = 0
+	assert.Equal(t, "allow", EvaluateJevVerdictWithShape(raw, cfg, RequestGuardShape{Parsed: true, Stream: true}, false, 0).Decision)
+}
+
+func TestAsyncDistillationMemoryAndCodexWhitelist(t *testing.T) {
+	srv := setupGuardMiniRedis(t)
+	prev := GetSecondStageReviewer()
+	t.Cleanup(func() { WaitRequestGuardAsyncForTest(); RegisterSecondStageReviewer(prev) })
+	cfg := operation_setting.DefaultRequestGuardConfig()
+	cfg.SecondStageEnabled = true
+	cfg.SecondStageMode = "shadow_async"
+	compiled, err := operation_setting.CompileRequestGuardConfig(cfg)
+	require.NoError(t, err)
+	reviewer := &stubSecondStageReviewer{name: "jev", verdict: EvaluateJevVerdict(&JevRawScores{Scores: map[string]float64{JevQuestionBulkDistillation: 0.85}}, cfg, false, 1)}
+	RegisterSecondStageReviewer(reviewer)
+	c := newGuardTestContext(1, 3101, "CLAUDE-MAX", "script", "", "")
+	_, rej := checkRequestGuardWithConfig(c, types.RelayFormatClaude, []byte(`{"messages":[{"role":"user","content":"test"}]}`), false, compiled, nil)
+	require.Nil(t, rej)
+	WaitRequestGuardAsyncForTest()
+	assert.Equal(t, []string{"risk_shape"}, GetRequestGuardDetourTags(c))
+	check := func(token int, recent bool) {
+		ctx := newGuardTestContext(1, token, "codex", "codex_cli_rs/0.11", "", "")
+		res, rejection := checkRequestGuardWithConfig(ctx, types.RelayFormatOpenAIResponses, []byte(`{"stream":true,"input":"next"}`), false, compiled, nil)
+		require.Nil(t, rejection)
+		require.Equal(t, RequestGuardDecisionAllowWhitelist, res.Decision)
+		if recent {
+			assert.Contains(t, res.RiskTags, "recent_distillation")
+			assert.Equal(t, []string{"distillation"}, GetRequestGuardDetourTags(ctx))
+		} else {
+			assert.Empty(t, GetRequestGuardDetourTags(ctx))
+		}
+	}
+	check(3102, false)
+	common.RedisEnabled = false
+	check(3101, true)
+	check(3102, false)
+	common.RedisEnabled = true
+	srv.FastForward(14 * time.Minute)
+	check(3101, true)
+	srv.FastForward(time.Minute)
+	check(3101, false)
+	assert.Equal(t, 1, reviewer.calls)
+}
+
+func TestGeminiRiskShape(t *testing.T) {
+	for _, tc := range []struct {
+		action, body string
+		risky        bool
+	}{
+		{"generateContent", `{"contents":[{"parts":[{"text":"test"}]}]}`, true},
+		{"streamGenerateContent", `{"contents":[{"role":"user","parts":[{"text":"test"}]}]}`, false},
+		{"generateContent", `{"contents":[{"role":"model","parts":[{"text":"answer"}]},{"role":"user","parts":[{"text":"next"}]}]}`, false},
+		{"generateContent", `{"contents":[{"role":"user","parts":[{"functionResponse":{"name":"result"}}]}]}`, false},
+	} {
+		parsed := parseRequestGuardPayload(types.RelayFormatGemini, []byte(tc.body), "/v1beta/models/gemini-test:"+tc.action)
+		assert.Equal(t, "gemini-test", parsed.Shape.Model)
+		assert.Equal(t, tc.risky, parsed.Shape.IsNonStreamSingleTurnNoTools(0))
+		if tc.risky {
+			assert.Equal(t, "test", parsed.UserText)
+		}
+	}
 }

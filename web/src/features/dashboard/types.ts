@@ -614,6 +614,10 @@ export interface RequestGuardConfig {
   second_stage_always_review_recent_502: boolean
   second_stage_trigger_tags: string[]
   second_stage_min_excerpt_chars: number
+  second_stage_action_jailbreak: 'block' | 'detour'
+  second_stage_action_explicit_nsfw: 'block' | 'detour'
+  second_stage_action_high_risk_abuse: 'block' | 'detour'
+  second_stage_action_bulk_distillation: 'block' | 'detour'
   second_stage_threshold_jailbreak: number
   second_stage_threshold_explicit_nsfw: number
   second_stage_threshold_high_risk_abuse: number

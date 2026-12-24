@@ -28,6 +28,7 @@ import type {
   ClientRoutingMode,
   ClientRoutingStatsResponse,
   ClientRoutingWindow,
+  RiskDetourTag,
 } from './types'
 
 export async function getCascadeOverview() {
@@ -134,6 +135,7 @@ export async function saveCascadeClientRoutingPolicy(
     group?: string
     mode: ClientRoutingMode
     allowed_client_profiles: ClientProfile[]
+    blocked_risk_tags: RiskDetourTag[]
   }[]
 ) {
   const res = await api.post<CascadeActionResponse>(

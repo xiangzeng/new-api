@@ -17,15 +17,18 @@ func RequestGuard() gin.HandlerFunc {
 	return func(c *gin.Context) {
 		var format types.RelayFormat
 		switch c.Request.URL.Path {
-		case "/v1/chat/completions":
+		case "/v1/chat/completions", "/v1/completions":
 			format = types.RelayFormatOpenAI
 		case "/v1/messages":
 			format = types.RelayFormatClaude
-		case "/v1/responses":
+		case "/v1/responses", "/v1/responses/compact":
 			format = types.RelayFormatOpenAIResponses
 		default:
-			c.Next()
-			return
+			if !service.IsGeminiGenerationPath(c.Request.URL.Path) {
+				c.Next()
+				return
+			}
+			format = types.RelayFormatGemini
 		}
 
 		compiled := operation_setting.GetRequestGuardConfig()

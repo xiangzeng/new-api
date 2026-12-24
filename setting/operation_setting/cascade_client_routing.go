@@ -8,6 +8,15 @@ import (
 )
 
 const (
+	RiskGuardDetour       = "risk_guard_detour"
+	ClientProfileMismatch = "client_profile_mismatch"
+	RiskDistillation      = "distillation"
+	RiskShape             = "risk_shape"
+	RiskSuspectUA         = "suspect_ua"
+	RiskJailbreak         = "jailbreak"
+	RiskExplicitNSFW      = "explicit_nsfw"
+	RiskHighRiskAbuse     = "high_risk_abuse"
+
 	ClientRoutingModeOff     = "off"
 	ClientRoutingModeShadow  = "shadow"
 	ClientRoutingModeEnforce = "enforce"
@@ -19,6 +28,23 @@ const (
 	ClientProfileChatClient    = "chat_client"
 	ClientProfileScriptUnknown = "script_unknown"
 )
+
+var AllRiskDetourTags = []string{RiskDistillation, RiskShape, RiskSuspectUA, RiskJailbreak, RiskExplicitNSFW, RiskHighRiskAbuse}
+
+func IsValidRiskDetourTag(tag string) bool {
+	return slices.Contains(AllRiskDetourTags, strings.ToLower(strings.TrimSpace(tag)))
+}
+
+func NormalizeRiskDetourTags(tags []string) []string {
+	out := []string{}
+	for _, tag := range tags {
+		tag = strings.ToLower(strings.TrimSpace(tag))
+		if slices.Contains(AllRiskDetourTags, tag) && !slices.Contains(out, tag) {
+			out = append(out, tag)
+		}
+	}
+	return out
+}
 
 // AllClientProfiles 标准化客户端画像枚举（按展示与识别顺序排列）
 var AllClientProfiles = []string{
@@ -72,14 +98,16 @@ func NormalizeClientProfiles(profiles []string) []string {
 // AllowedClientProfiles 为空表示不限制，完全兼容现有全部渠道。
 type ChannelClientRoutingPolicy struct {
 	Mode                  string   `json:"mode"`
+	BlockedRiskTags       []string `json:"blocked_risk_tags"`
 	AllowedClientProfiles []string `json:"allowed_client_profiles"`
 }
 
 // EffectiveChannelClientRoutingPolicy 结合作用域回退与全局模式上限裁剪后的生效策略。
 type EffectiveChannelClientRoutingPolicy struct {
-	Scope                 string   `json:"scope"`                   // none | channel | group
-	Mode                  string   `json:"mode"`                    // 实际生效模式（已受全局模式裁剪）
-	ChannelMode           string   `json:"channel_mode"`            // 渠道/分组自身配置的模式
+	Scope                 string   `json:"scope"`        // none | channel | group
+	Mode                  string   `json:"mode"`         // 实际生效模式（已受全局模式裁剪）
+	ChannelMode           string   `json:"channel_mode"` // 渠道/分组自身配置的模式
+	BlockedRiskTags       []string `json:"blocked_risk_tags"`
 	AllowedClientProfiles []string `json:"allowed_client_profiles"` // 允许放行的画像枚举列表，空 = 不限制
 }
 
@@ -166,8 +194,8 @@ func ResolveChannelClientRoutingPolicy(group string, channelId int) EffectiveCha
 	channelMode := NormalizeClientRoutingMode(raw.Mode)
 	allowed := NormalizeClientProfiles(raw.AllowedClientProfiles)
 	effectiveMode := EffectiveModeWithGlobal(globalMode, channelMode)
-	if len(allowed) == 0 {
-		// 空准入列表等同不限制
+	blocked := NormalizeRiskDetourTags(raw.BlockedRiskTags)
+	if len(allowed) == 0 && len(blocked) == 0 {
 		effectiveMode = ClientRoutingModeOff
 	}
 	return EffectiveChannelClientRoutingPolicy{
@@ -175,27 +203,40 @@ func ResolveChannelClientRoutingPolicy(group string, channelId int) EffectiveCha
 		Mode:                  effectiveMode,
 		ChannelMode:           channelMode,
 		AllowedClientProfiles: allowed,
+		BlockedRiskTags:       blocked,
 	}
 }
 
-// EvaluateChannelClientAdmission 评估给定客户端画像是否允许进入指定分组下的指定渠道。
-// 返回值：
-//   - allowed: false 表示应在实际选路中跳过该渠道（仅 enforce 且不匹配时为 false）
-//   - wouldSkip: true 表示处于 shadow 观测态下本应跳过但未跳过
-//   - effectiveMode: 当前生效模式（off / shadow / enforce）
-func EvaluateChannelClientAdmission(group string, channelId int, clientProfile string) (allowed bool, wouldSkip bool, effectiveMode string) {
-	if clientProfile == "" {
-		return true, false, ClientRoutingModeOff
+type ChannelClientAdmission struct {
+	Mode            string
+	Reason          string
+	MatchedRiskTags []string
+}
+
+func (a ChannelClientAdmission) Denied() bool {
+	return a.Reason != "" && a.Mode == ClientRoutingModeEnforce
+}
+
+func (a ChannelClientAdmission) WouldSkip() bool {
+	return a.Reason != "" && a.Mode == ClientRoutingModeShadow
+}
+
+// 风险拒收优先于画像不匹配，避免画像兜底放回同样命中风险的渠道。
+func EvaluateChannelClientAdmission(group string, channelID int, clientProfile string, riskTags []string) ChannelClientAdmission {
+	policy := ResolveChannelClientRoutingPolicy(group, channelID)
+	result := ChannelClientAdmission{Mode: policy.Mode}
+	if policy.Mode == ClientRoutingModeOff {
+		return result
 	}
-	policy := ResolveChannelClientRoutingPolicy(group, channelId)
-	if policy.Mode == ClientRoutingModeOff || len(policy.AllowedClientProfiles) == 0 {
-		return true, false, policy.Mode
+	for _, tag := range policy.BlockedRiskTags {
+		if slices.Contains(riskTags, tag) {
+			result.MatchedRiskTags = append(result.MatchedRiskTags, tag)
+		}
 	}
-	if slices.Contains(policy.AllowedClientProfiles, strings.ToLower(strings.TrimSpace(clientProfile))) {
-		return true, false, policy.Mode
+	if len(result.MatchedRiskTags) > 0 {
+		result.Reason = RiskGuardDetour
+	} else if clientProfile != "" && len(policy.AllowedClientProfiles) > 0 && !slices.Contains(policy.AllowedClientProfiles, strings.ToLower(strings.TrimSpace(clientProfile))) {
+		result.Reason = ClientProfileMismatch
 	}
-	if policy.Mode == ClientRoutingModeEnforce {
-		return false, false, ClientRoutingModeEnforce
-	}
-	return true, true, ClientRoutingModeShadow
+	return result
 }

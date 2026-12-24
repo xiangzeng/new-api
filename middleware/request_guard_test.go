@@ -9,6 +9,9 @@ import (
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
+	"github.com/QuantumNous/new-api/dto"
+	"github.com/QuantumNous/new-api/i18n"
+	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/service"
 	"github.com/QuantumNous/new-api/setting/operation_setting"
 	"github.com/alicebob/miniredis/v2"
@@ -106,4 +109,115 @@ func TestRequestGuardMiddlewareBeforeDistribution(t *testing.T) {
 	w5 := post("/v1/messages", hugeClean, "888")
 	require.Equal(t, http.StatusForbidden, w5.Code)
 	assert.Equal(t, 2, downstreamCalls)
+}
+
+func TestRiskRoutingHomeDetourAndUnbilledRejection(t *testing.T) {
+	setupPreRelayErrorLogTest(t)
+	require.NoError(t, i18n.Init())
+	sqlDB, err := model.DB.DB()
+	require.NoError(t, err)
+	sqlDB.SetMaxOpenConns(1)
+	require.NoError(t, model.DB.AutoMigrate(&model.Channel{}, &model.Ability{}, &model.RequestGuardEvent{}))
+	const group = "risk-routing-test"
+	const name = "claude-test"
+	for _, id := range []int{74, 80} {
+		require.NoError(t, model.DB.Create(&model.Channel{Id: id, Group: group, Models: name, Status: common.ChannelStatusEnabled, Key: "test-channel-key"}).Error)
+		require.NoError(t, model.DB.Create(&model.Ability{Group: group, Model: name, ChannelId: id, Enabled: true}).Error)
+	}
+	prevCache := common.MemoryCacheEnabled
+	common.MemoryCacheEnabled = true
+	model.InitChannelCache()
+	cascade := operation_setting.GetCascadeSetting()
+	routing := operation_setting.GetCascadeClientRoutingSetting()
+	affinity := operation_setting.GetChannelAffinitySetting()
+	oldCascade, oldRouting, oldAffinity := *cascade, *routing, *affinity
+	oldGuard := operation_setting.GetRequestGuardConfig().Config
+	t.Cleanup(func() {
+		service.WaitRequestGuardAsyncForTest()
+		*cascade, *routing, *affinity = oldCascade, oldRouting, oldAffinity
+		_, _ = operation_setting.SetRequestGuardConfig(oldGuard)
+		common.MemoryCacheEnabled = prevCache
+		_ = sqlDB.Close()
+	})
+	_, err = operation_setting.SetRequestGuardConfig(operation_setting.DefaultRequestGuardConfig())
+	require.NoError(t, err)
+	cascade.Enabled = true
+	cascade.ClientRoutingMode = "enforce"
+	cascade.ClientRoutingFallbackOnEmpty = true
+	affinity.Enabled = true
+	affinity.HomeMode = true
+	policy := operation_setting.ChannelClientRoutingPolicy{Mode: "enforce", BlockedRiskTags: []string{"risk_shape"}}
+	routing.ChannelPolicies = map[int]operation_setting.ChannelClientRoutingPolicy{74: policy}
+	routing.GroupChannelPolicies = nil
+	router := gin.New()
+	var pinned bool
+	var served []int
+	var admin map[string]any
+	router.POST("/v1/messages", RouteTag("relay"), BodyStorageCleanup(), func(c *gin.Context) {
+		if pinned {
+			common.SetContextKey(c, constant.ContextKeyTokenSpecificChannelId, "74")
+		}
+		c.Set("id", 419)
+		c.Set("token_id", 3101)
+		c.Set(common.RequestIdKey, common.GetUUID())
+		common.SetContextKey(c, constant.ContextKeyUserGroupBlocks, dto.UserGroupBlocks{})
+		common.SetContextKey(c, constant.ContextKeyUsingGroup, group)
+	}, RequestGuard(), ClientProfile(), Distribute(), func(c *gin.Context) {
+		served = append(served, c.GetInt("channel_id"))
+		admin = map[string]any{}
+		service.AppendChannelAffinityAdminInfo(c, admin)
+		service.AppendClientRoutingAdminInfo(c, admin)
+		c.Status(200)
+	})
+	post := func(stream string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest("POST", "/v1/messages", strings.NewReader(`{"model":"claude-test","stream":`+stream+`,"messages":[{"role":"user","content":"private-prompt"}]}`))
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Authorization", "Bearer private-api-key")
+		w := httptest.NewRecorder()
+		router.ServeHTTP(w, req)
+		service.WaitRequestGuardAsyncForTest()
+		return w
+	}
+	require.Equal(t, 200, post("true").Code)
+	require.Equal(t, []int{74}, served)
+	rpm := model.GetChannelRpm(group, 74)
+	require.Equal(t, 200, post("false").Code)
+	require.Equal(t, []int{74, 80}, served)
+	assert.Equal(t, rpm, model.GetChannelRpm(group, 74))
+	require.Contains(t, admin, "channel_affinity")
+	assert.Equal(t, "risk_guard_detour", admin["channel_affinity"].(map[string]any)["detour_reason"])
+	assert.Equal(t, []string{"risk_shape"}, admin["client_routing"].(map[string]any)["matched_risk_tags"])
+	routing.ChannelPolicies = map[int]operation_setting.ChannelClientRoutingPolicy{74: policy, 80: policy}
+	blocked := post("false")
+	require.Equal(t, 403, blocked.Code, blocked.Body.String())
+	assert.Contains(t, blocked.Body.String(), "risk_guard_detour")
+	assert.Equal(t, rpm, model.GetChannelRpm(group, 74))
+	logs := errorLogs(t)
+	require.Len(t, logs, 1)
+	assert.Zero(t, logs[0].Quota)
+	assert.Zero(t, logs[0].ChannelId)
+	assert.Contains(t, logs[0].Other, `"matched_risk_tags":["risk_shape"]`)
+	samples := service.GetClientRoutingStats(service.ClientRoutingStatsQuery{Group: group, OnlyDetour: true}).Samples
+	require.NotEmpty(t, samples)
+	assert.Zero(t, samples[0].FinalChannelID)
+	assert.Equal(t, "risk_guard_detour", samples[0].DetourReason)
+	assert.Equal(t, []string{"risk_shape"}, samples[0].MatchedRiskTags)
+	raw, err := common.Marshal([]any{admin, samples, logs})
+	require.NoError(t, err)
+	assert.NotContains(t, string(raw), "private-prompt")
+	assert.NotContains(t, string(raw), "private-api-key")
+	require.Equal(t, 200, post("true").Code)
+	assert.Equal(t, []int{74, 80, 74}, served)
+	pinned = true
+	require.Equal(t, http.StatusForbidden, post("false").Code)
+	assert.Len(t, served, 3)
+	pinned = false
+	cascade.ClientRoutingMode = "shadow"
+	require.Equal(t, http.StatusOK, post("false").Code)
+	require.Equal(t, []int{74, 80, 74, 74}, served)
+	shadow := admin["client_routing"].(map[string]any)
+	assert.Equal(t, false, shadow["detour"])
+	assert.Equal(t, []int{74}, shadow["would_skip_channels"])
+	assert.Equal(t, []string{"risk_shape"}, shadow["matched_risk_tags"])
+
 }

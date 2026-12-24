@@ -89,6 +89,14 @@ export type ClientProfile =
   | 'chat_client'
   | 'script_unknown'
 
+export type RiskDetourTag =
+  | 'distillation'
+  | 'risk_shape'
+  | 'suspect_ua'
+  | 'jailbreak'
+  | 'explicit_nsfw'
+  | 'high_risk_abuse'
+
 export type ClientRoutingWindow = '15m' | '1h' | 'today'
 
 export type EffectiveChannelClientRoutingPolicy = {
@@ -96,6 +104,7 @@ export type EffectiveChannelClientRoutingPolicy = {
   mode: ClientRoutingMode
   channel_mode: ClientRoutingMode
   allowed_client_profiles: ClientProfile[]
+  blocked_risk_tags?: RiskDetourTag[]
 }
 
 export type ChannelClientProfileSummary = {
@@ -142,6 +151,7 @@ export type ClientRoutingSample = {
   final_channel_id: number
   detour: boolean
   detour_reason?: string
+  matched_risk_tags?: RiskDetourTag[]
   fallback_bypass?: boolean
 }
 

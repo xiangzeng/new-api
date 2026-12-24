@@ -10,6 +10,7 @@ import (
 	"github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/logger"
 	"github.com/QuantumNous/new-api/model"
+	"github.com/QuantumNous/new-api/setting/operation_setting"
 	"github.com/gin-gonic/gin"
 )
 
@@ -20,6 +21,7 @@ type RetryParam struct {
 	RequestPath       string
 	Retry             *int
 	resetNextTry      bool
+	RiskRejected      bool
 	ExcludeChannelIDs map[int]struct{}
 }
 
@@ -227,14 +229,15 @@ func cacheGetCascadeChannelExcluding(param *RetryParam, userGroup string, tried 
 	if IsChannelAffinityFirstPlacement(param.Ctx) {
 		watermarkRatio = GetChannelAffinityHomeHardWatermarkRatio()
 	}
+	param.RiskRejected = false
 	selectOpts := model.CascadeSelectOptions{
 		ClientProfile: GetClientProfile(param.Ctx),
-		OnClientSkip: func(channelId int, shadow bool) {
-			reason := ""
-			if !shadow {
-				reason = ClientAffinityDetourReasonProfileMismatch
+		RiskTags:      GetRequestGuardDetourTags(param.Ctx),
+		OnClientSkip: func(channelId int, admission operation_setting.ChannelClientAdmission) {
+			if admission.Denied() && admission.Reason == operation_setting.RiskGuardDetour {
+				param.RiskRejected = true
 			}
-			RecordClientRoutingSkip(param.Ctx, channelId, shadow, reason)
+			RecordClientRoutingSkip(param.Ctx, channelId, admission.WouldSkip(), admission.Reason, admission.MatchedRiskTags...)
 		},
 		OnFallbackBypass: func(_ int) {
 			MarkClientRoutingFallbackBypass(param.Ctx)

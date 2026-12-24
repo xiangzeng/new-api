@@ -35,11 +35,12 @@ import { Label } from '@/components/ui/label'
 import { cn } from '@/lib/utils'
 
 import { saveCascadeClientRoutingPolicy } from '../api'
-import { CLIENT_PROFILE_LIST } from '../lib/client-profiles'
+import { CLIENT_PROFILE_LIST, RISK_TAG_LABELS } from '../lib/client-profiles'
 import type {
   ClientProfile,
   ClientRoutingMode,
   EffectiveChannelClientRoutingPolicy,
+  RiskDetourTag,
 } from '../types'
 
 type ClientRoutingDialogProps = {
@@ -80,11 +81,16 @@ export function ClientRoutingDialog({
     policy?.allowed_client_profiles ?? []
   )
 
+  const [blocked, setBlocked] = useState<RiskDetourTag[]>(
+    policy?.blocked_risk_tags ?? []
+  )
+
   const saveMutation = useMutation({
     mutationFn: async (payload: {
       scope: 'channel' | 'group'
       mode: ClientRoutingMode
       allowed: ClientProfile[]
+      blocked: RiskDetourTag[]
     }) =>
       saveCascadeClientRoutingPolicy([
         {
@@ -93,6 +99,7 @@ export function ClientRoutingDialog({
           group,
           mode: payload.mode,
           allowed_client_profiles: payload.allowed,
+          blocked_risk_tags: payload.blocked,
         },
       ]),
     onSuccess: (res) => {
@@ -123,19 +130,19 @@ export function ClientRoutingDialog({
 
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
-      <DialogContent className='sm:max-w-md'>
+      <DialogContent className='max-h-[90dvh] grid-rows-[auto_minmax(0,1fr)_auto] sm:max-w-lg'>
         <DialogHeader>
           <DialogTitle>
             {t('Client Admission Routing')} — #{channelId} {channelName}
           </DialogTitle>
           <DialogDescription>
             {t(
-              'Restrict which client profiles may enter this channel. Non-matching traffic detours smoothly to the next channel without errors or clearing home affinity.'
+              'Requests must match an allowed profile and have no rejected risk tags. A detour keeps the original home channel.'
             )}
           </DialogDescription>
         </DialogHeader>
 
-        <div className='space-y-4'>
+        <div className='min-h-0 space-y-4 overflow-y-auto px-1'>
           {globalMode !== 'enforce' && (
             <div className='rounded-md border border-dashed border-amber-500/50 bg-amber-500/5 px-3 py-2 text-xs text-amber-700 dark:text-amber-300'>
               {globalMode === 'off'
@@ -267,16 +274,50 @@ export function ClientRoutingDialog({
               })}
             </div>
           </div>
+          <fieldset className='space-y-2'>
+            <legend className='text-sm font-medium'>
+              {t('Risks rejected by this channel')}
+            </legend>
+            <p className='text-muted-foreground text-xs'>
+              {t('Leave empty to accept all risks. Matches go to the next eligible channel. If none accepts, the request returns 403 without charge.')}
+            </p>
+            <div className='grid grid-cols-1 gap-2 sm:grid-cols-2'>
+              {(Object.keys(RISK_TAG_LABELS) as RiskDetourTag[]).map((tag) => {
+                const checked = blocked.includes(tag)
+                return (
+                  <label
+                    key={tag}
+                    className={cn(
+                      'flex cursor-pointer items-center gap-2 rounded-md border px-2.5 py-2 text-xs',
+                      checked && 'border-primary bg-muted/40'
+                    )}
+                  >
+                    <Checkbox
+                      checked={checked}
+                      onCheckedChange={(value) =>
+                        setBlocked((prev) =>
+                          value === true
+                            ? [...prev, tag]
+                            : prev.filter((item) => item !== tag)
+                        )
+                      }
+                    />
+                    {t(RISK_TAG_LABELS[tag])}
+                  </label>
+                )
+              })}
+            </div>
+          </fieldset>
         </div>
 
-        <DialogFooter className='flex-row items-center justify-between sm:justify-between'>
+        <DialogFooter className='flex-row flex-wrap items-center justify-between sm:justify-between'>
           <Button
             type='button'
             variant='outline'
             size='sm'
             disabled={saveMutation.isPending}
             onClick={() =>
-              saveMutation.mutate({ scope, mode: 'off', allowed: [] })
+              saveMutation.mutate({ scope, mode: 'off', allowed: [], blocked: [] })
             }
           >
             {t('Reset to unrestricted')}
@@ -295,7 +336,7 @@ export function ClientRoutingDialog({
               type='button'
               size='sm'
               disabled={saveMutation.isPending}
-              onClick={() => saveMutation.mutate({ scope, mode, allowed })}
+              onClick={() => saveMutation.mutate({ scope, mode, allowed, blocked })}
             >
               {t('Save')}
             </Button>

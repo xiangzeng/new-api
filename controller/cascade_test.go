@@ -284,3 +284,22 @@ func TestMergeClientRoutingPolicies(t *testing.T) {
 	_, err = mergeClientRoutingPolicies(current, []clientRoutingPolicyItem{{Scope: "channel", ChannelId: 74, Mode: "enforce", AllowedClientProfiles: []string{"invalid_bot"}}})
 	assert.Error(t, err)
 }
+
+func TestMergeClientRoutingRiskPolicies(t *testing.T) {
+	item := clientRoutingPolicyItem{Scope: "group", Group: "codex", ChannelId: 74, Mode: "enforce", BlockedRiskTags: []string{" Distillation ", "distillation", "risk_shape"}}
+	saved, err := mergeClientRoutingPolicies(cascadeClientRoutingPolicyMaps{}, []clientRoutingPolicyItem{item})
+	require.NoError(t, err)
+	assert.Equal(t, []string{"distillation", "risk_shape"}, saved.GroupChannelPolicies["codex"][74].BlockedRiskTags)
+	cloned, err := mergeClientRoutingPolicies(saved, nil)
+	require.NoError(t, err)
+	cloned.GroupChannelPolicies["codex"][74].BlockedRiskTags[0] = "suspect_ua"
+	assert.Equal(t, "distillation", saved.GroupChannelPolicies["codex"][74].BlockedRiskTags[0])
+	item.BlockedRiskTags = []string{"unknown"}
+	_, err = mergeClientRoutingPolicies(saved, []clientRoutingPolicyItem{item})
+	require.Error(t, err)
+	item.BlockedRiskTags = []string{}
+	item.Mode = "off"
+	cleared, err := mergeClientRoutingPolicies(saved, []clientRoutingPolicyItem{item})
+	require.NoError(t, err)
+	assert.Empty(t, cleared.GroupChannelPolicies)
+}

@@ -38,6 +38,9 @@ const (
 	RequestGuardActionGrayBlock = "gray_block"
 	RequestGuardActionBlock     = "block"
 
+	SecondStageActionBlock  = "block"
+	SecondStageActionDetour = "detour"
+
 	SecondStageModeOff         = "off"
 	SecondStageModeShadowAsync = "shadow_async"
 	SecondStageModeShadowSync  = "shadow_sync"
@@ -170,38 +173,42 @@ type RequestGuardConfig struct {
 	SourcePolicies []RequestGuardSourcePolicy `json:"source_policies"`
 
 	// 二审扩展（阶段 2 #372 接 TypeSafe AI Jev）
-	SecondStageEnabled                   bool     `json:"second_stage_enabled"`
-	SecondStageMode                      string                     `json:"second_stage_mode"`                         // off | shadow_async | shadow_sync | enforce
-	SecondStageEnforceGroups             []string                   `json:"second_stage_enforce_groups"`               // 非空时仅对匹配分组启用同步 enforce，其余 enforce 降级为 shadow_async
-	SecondStageViolationCooldownEnabled  bool                       `json:"second_stage_violation_cooldown_enabled"`   // 同步 Jev 拦截达到阶梯次数后临时冷却
-	SecondStageViolationWindowSeconds    int                        `json:"second_stage_violation_window_seconds"`     // 违规计数滑窗时长（秒）
-	SecondStageViolationCooldownRiskOnly bool                       `json:"second_stage_violation_cooldown_risk_only"` // 仅冷却高危形态请求，避免误伤正常编程
-	SecondStageViolationCooldownPerToken bool                       `json:"second_stage_violation_cooldown_per_token"` // 按 token 维度冷却（关闭则按 user）
-	SecondStageViolationCooldownSteps    []RequestGuardCooldownStep `json:"second_stage_violation_cooldown_steps"`     // 冷却阶梯（按 count 升序）
-	SecondStageEndpoint                  string   `json:"second_stage_endpoint"`                     // 默认 https://api.typesafe.ai/v1/systemone
-	SecondStageModel                     string   `json:"second_stage_model"`                        // 默认 jev-latest
-	SecondStageTimeoutMs                 int      `json:"second_stage_timeout_ms"`                   // 默认 1500
-	SecondStageCacheTTLSeconds           int      `json:"second_stage_cache_ttl_seconds"`            // 默认 600
-	SecondStageSampleRate                float64  `json:"second_stage_sample_rate"`                  // [0, 1], 默认 1.0
-	SecondStageAlwaysReviewRecent502     bool     `json:"second_stage_always_review_recent_502"`     // 默认 true
-	SecondStageTriggerTags               []string `json:"second_stage_trigger_tags"`                 // 为空时覆盖全部灰区标签
-	SecondStageMinExcerptChars           int      `json:"second_stage_min_excerpt_chars"`            // 默认 0
-	SecondStageThresholdJailbreak        float64  `json:"second_stage_threshold_jailbreak"`          // 0=关闭该维度，否则 [0.05, 1.0]
-	SecondStageThresholdExplicitNSFW     float64  `json:"second_stage_threshold_explicit_nsfw"`      // 0=关闭该维度，否则 [0.05, 1.0]
-	SecondStageThresholdHighRiskAbuse    float64  `json:"second_stage_threshold_high_risk_abuse"`    // 0=关闭该维度，否则 [0.05, 1.0]
-	SecondStageThresholdBulkDistillation float64  `json:"second_stage_threshold_bulk_distillation"`  // 0=关闭该维度，否则 [0.05, 1.0]
-	SecondStageBlockOnRiskLevelBlock     bool     `json:"second_stage_block_on_risk_level_block"`    // 是否允许 choice=block 独立触发拦截
-	SecondStageRiskLevelBlockConfidence  float64  `json:"second_stage_risk_level_block_confidence"`  // choice=block 最小置信度
-	SecondStageCircuitFailThreshold      int      `json:"second_stage_circuit_fail_threshold"`       // 连续失败多少次熔断
-	SecondStageCircuitOpenSeconds        int      `json:"second_stage_circuit_open_seconds"`         // 熔断冷却时长（秒）
-	SecondStageFailClosedGroups          []string                    `json:"second_stage_fail_closed_groups"`           // enforce 下 Jev 异常时 fail-closed 分组
-	SecondStageFailClosedTokenIDs        []int                       `json:"second_stage_fail_closed_token_ids"`        // enforce 下 Jev 异常时 fail-closed 令牌
-	SecondStageFailClosedUserIDs         []int                       `json:"second_stage_fail_closed_user_ids"`         // enforce 下 Jev 异常时 fail-closed 用户
-	SecondStageEvidenceSamplingEnabled   bool                           `json:"second_stage_evidence_sampling_enabled"`    // 短期抽样取证开关（仅 Redis + 本地归档临时存储，不入永久库）
-	SecondStageEvidenceTTLSeconds        int                            `json:"second_stage_evidence_ttl_seconds"`         // 抽样片段保留 TTL（秒，300-604800）
-	SecondStageEvidenceMaxBytes          int                            `json:"second_stage_evidence_max_bytes"`           // 取证保留字节上限（0=自动对齐 max_excerpt_bytes，最高 16384）
-	SecondStageEvidencePeerNodes         []RequestGuardEvidencePeerNode `json:"second_stage_evidence_peer_nodes"`          // 跨节点取证查询/导出对端节点列表
-	SecondStageCustomRules               []RequestGuardJevCustomRule    `json:"second_stage_custom_rules"`                 // Jev 判别知识库规则（上限 20 条，热同步并联动缓存版本）
+	SecondStageEnabled                   bool                           `json:"second_stage_enabled"`
+	SecondStageMode                      string                         `json:"second_stage_mode"`                         // off | shadow_async | shadow_sync | enforce
+	SecondStageEnforceGroups             []string                       `json:"second_stage_enforce_groups"`               // 非空时仅对匹配分组启用同步 enforce，其余 enforce 降级为 shadow_async
+	SecondStageViolationCooldownEnabled  bool                           `json:"second_stage_violation_cooldown_enabled"`   // 同步 Jev 拦截达到阶梯次数后临时冷却
+	SecondStageViolationWindowSeconds    int                            `json:"second_stage_violation_window_seconds"`     // 违规计数滑窗时长（秒）
+	SecondStageViolationCooldownRiskOnly bool                           `json:"second_stage_violation_cooldown_risk_only"` // 仅冷却高危形态请求，避免误伤正常编程
+	SecondStageViolationCooldownPerToken bool                           `json:"second_stage_violation_cooldown_per_token"` // 按 token 维度冷却（关闭则按 user）
+	SecondStageViolationCooldownSteps    []RequestGuardCooldownStep     `json:"second_stage_violation_cooldown_steps"`     // 冷却阶梯（按 count 升序）
+	SecondStageEndpoint                  string                         `json:"second_stage_endpoint"`                     // 默认 https://api.typesafe.ai/v1/systemone
+	SecondStageModel                     string                         `json:"second_stage_model"`                        // 默认 jev-latest
+	SecondStageTimeoutMs                 int                            `json:"second_stage_timeout_ms"`                   // 默认 1500
+	SecondStageCacheTTLSeconds           int                            `json:"second_stage_cache_ttl_seconds"`            // 默认 600
+	SecondStageSampleRate                float64                        `json:"second_stage_sample_rate"`                  // [0, 1], 默认 1.0
+	SecondStageAlwaysReviewRecent502     bool                           `json:"second_stage_always_review_recent_502"`     // 默认 true
+	SecondStageTriggerTags               []string                       `json:"second_stage_trigger_tags"`                 // 为空时覆盖全部灰区标签
+	SecondStageMinExcerptChars           int                            `json:"second_stage_min_excerpt_chars"`            // 默认 0
+	SecondStageActionJailbreak           string                         `json:"second_stage_action_jailbreak"`
+	SecondStageActionExplicitNSFW        string                         `json:"second_stage_action_explicit_nsfw"`
+	SecondStageActionHighRiskAbuse       string                         `json:"second_stage_action_high_risk_abuse"`
+	SecondStageActionBulkDistillation    string                         `json:"second_stage_action_bulk_distillation"`
+	SecondStageThresholdJailbreak        float64                        `json:"second_stage_threshold_jailbreak"`         // 0=关闭该维度，否则 [0.05, 1.0]
+	SecondStageThresholdExplicitNSFW     float64                        `json:"second_stage_threshold_explicit_nsfw"`     // 0=关闭该维度，否则 [0.05, 1.0]
+	SecondStageThresholdHighRiskAbuse    float64                        `json:"second_stage_threshold_high_risk_abuse"`   // 0=关闭该维度，否则 [0.05, 1.0]
+	SecondStageThresholdBulkDistillation float64                        `json:"second_stage_threshold_bulk_distillation"` // 0=关闭该维度，否则 [0.05, 1.0]
+	SecondStageBlockOnRiskLevelBlock     bool                           `json:"second_stage_block_on_risk_level_block"`   // 是否允许 choice=block 独立触发拦截
+	SecondStageRiskLevelBlockConfidence  float64                        `json:"second_stage_risk_level_block_confidence"` // choice=block 最小置信度
+	SecondStageCircuitFailThreshold      int                            `json:"second_stage_circuit_fail_threshold"`      // 连续失败多少次熔断
+	SecondStageCircuitOpenSeconds        int                            `json:"second_stage_circuit_open_seconds"`        // 熔断冷却时长（秒）
+	SecondStageFailClosedGroups          []string                       `json:"second_stage_fail_closed_groups"`          // enforce 下 Jev 异常时 fail-closed 分组
+	SecondStageFailClosedTokenIDs        []int                          `json:"second_stage_fail_closed_token_ids"`       // enforce 下 Jev 异常时 fail-closed 令牌
+	SecondStageFailClosedUserIDs         []int                          `json:"second_stage_fail_closed_user_ids"`        // enforce 下 Jev 异常时 fail-closed 用户
+	SecondStageEvidenceSamplingEnabled   bool                           `json:"second_stage_evidence_sampling_enabled"`   // 短期抽样取证开关（仅 Redis + 本地归档临时存储，不入永久库）
+	SecondStageEvidenceTTLSeconds        int                            `json:"second_stage_evidence_ttl_seconds"`        // 抽样片段保留 TTL（秒，300-604800）
+	SecondStageEvidenceMaxBytes          int                            `json:"second_stage_evidence_max_bytes"`          // 取证保留字节上限（0=自动对齐 max_excerpt_bytes，最高 16384）
+	SecondStageEvidencePeerNodes         []RequestGuardEvidencePeerNode `json:"second_stage_evidence_peer_nodes"`         // 跨节点取证查询/导出对端节点列表
+	SecondStageCustomRules               []RequestGuardJevCustomRule    `json:"second_stage_custom_rules"`                // Jev 判别知识库规则（上限 20 条，热同步并联动缓存版本）
 }
 
 // CompiledSourcePolicy 预编译后的来源策略，热路径只读无锁访问。
@@ -565,6 +572,7 @@ func DefaultRequestGuardConfig() RequestGuardConfig {
 			"roo-code/",
 			"roocode/",
 			"codex/",
+			"codex_cli_rs/",
 			"vscode/",
 			"continue/",
 			"aider/",
@@ -640,6 +648,10 @@ func DefaultRequestGuardConfig() RequestGuardConfig {
 		SecondStageAlwaysReviewRecent502:     true,
 		SecondStageTriggerTags:               []string{},
 		SecondStageMinExcerptChars:           0,
+		SecondStageActionJailbreak:           SecondStageActionBlock,
+		SecondStageActionExplicitNSFW:        SecondStageActionBlock,
+		SecondStageActionHighRiskAbuse:       SecondStageActionBlock,
+		SecondStageActionBulkDistillation:    SecondStageActionBlock,
 		SecondStageThresholdJailbreak:        0.85,
 		SecondStageThresholdExplicitNSFW:     0.85,
 		SecondStageThresholdHighRiskAbuse:    0.80,
@@ -797,6 +809,21 @@ func CompileRequestGuardConfig(cfg RequestGuardConfig) (*CompiledRequestGuardCon
 		cfg.SecondStageViolationCooldownSteps = steps
 	}
 
+	for name, action := range map[string]*string{
+		"second_stage_action_jailbreak":         &cfg.SecondStageActionJailbreak,
+		"second_stage_action_explicit_nsfw":     &cfg.SecondStageActionExplicitNSFW,
+		"second_stage_action_high_risk_abuse":   &cfg.SecondStageActionHighRiskAbuse,
+		"second_stage_action_bulk_distillation": &cfg.SecondStageActionBulkDistillation,
+	} {
+		switch strings.ToLower(strings.TrimSpace(*action)) {
+		case "", SecondStageActionBlock:
+			*action = SecondStageActionBlock
+		case SecondStageActionDetour:
+			*action = SecondStageActionDetour
+		default:
+			return nil, fmt.Errorf("%s must be block or detour", name)
+		}
+	}
 	cfg.SecondStageMode = strings.ToLower(strings.TrimSpace(cfg.SecondStageMode))
 	if cfg.SecondStageMode == "" {
 		cfg.SecondStageMode = SecondStageModeShadowAsync

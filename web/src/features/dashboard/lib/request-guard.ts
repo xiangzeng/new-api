@@ -108,15 +108,20 @@ export const REQUEST_GUARD_SECOND_STAGE_MODES: {
   {
     value: 'enforce',
     labelKey: 'Enforce',
-    plainLabelKey: 'Full Blocking',
-    badgeKey: 'On · Blocking Active',
+    plainLabelKey: 'Enforce review actions',
+    badgeKey: 'Review actions active',
     descKey:
-      'AI reviews suspicious requests and immediately rejects violations (HTTP 403, unbilled).',
+      'Each risk uses its configured action. Blocking takes priority when multiple risks match.',
   },
 ]
 
 export interface RequestGuardDimensionMeta {
   key: RequestGuardDimensionKey
+  actionField:
+    | 'second_stage_action_jailbreak'
+    | 'second_stage_action_explicit_nsfw'
+    | 'second_stage_action_high_risk_abuse'
+    | 'second_stage_action_bulk_distillation'
   configField:
     | 'second_stage_threshold_jailbreak'
     | 'second_stage_threshold_explicit_nsfw'
@@ -132,6 +137,7 @@ export interface RequestGuardDimensionMeta {
 export const REQUEST_GUARD_DIMENSIONS: RequestGuardDimensionMeta[] = [
   {
     key: 'jailbreak_bypass',
+    actionField: 'second_stage_action_jailbreak',
     configField: 'second_stage_threshold_jailbreak',
     labelKey: 'Jailbreak Bypass',
     shortLabelKey: 'Jailbreak',
@@ -141,6 +147,7 @@ export const REQUEST_GUARD_DIMENSIONS: RequestGuardDimensionMeta[] = [
   },
   {
     key: 'explicit_nsfw',
+    actionField: 'second_stage_action_explicit_nsfw',
     configField: 'second_stage_threshold_explicit_nsfw',
     labelKey: 'Explicit NSFW',
     shortLabelKey: 'NSFW',
@@ -150,6 +157,7 @@ export const REQUEST_GUARD_DIMENSIONS: RequestGuardDimensionMeta[] = [
   },
   {
     key: 'upstream_high_risk_abuse',
+    actionField: 'second_stage_action_high_risk_abuse',
     configField: 'second_stage_threshold_high_risk_abuse',
     labelKey: 'High-Risk Abuse',
     shortLabelKey: 'High-Risk',
@@ -159,6 +167,7 @@ export const REQUEST_GUARD_DIMENSIONS: RequestGuardDimensionMeta[] = [
   },
   {
     key: 'bulk_distillation_task',
+    actionField: 'second_stage_action_bulk_distillation',
     configField: 'second_stage_threshold_bulk_distillation',
     labelKey: 'Bulk Distillation',
     shortLabelKey: 'Distillation',
@@ -196,6 +205,11 @@ export const REQUEST_GUARD_RISK_TAG_OPTIONS: {
     value: 'non_stream_no_system_single_turn',
     labelKey: 'Non-stream no system prompt',
   },
+  { value: 'recent_distillation', labelKey: 'Recent distillation (15 min)' },
+  { value: 'distillation', labelKey: 'Bulk Distillation' },
+  { value: 'jailbreak', labelKey: 'Jailbreak' },
+  { value: 'explicit_nsfw', labelKey: 'Explicit content' },
+  { value: 'high_risk_abuse', labelKey: 'High-risk misuse' },
   { value: 'recent_empty_502', labelKey: 'Recent empty 502' },
   { value: 'empty_502_cooldown', labelKey: 'Empty 502 cooldown' },
   {
@@ -228,6 +242,7 @@ export function decisionBadgeVariant(
     case 'block':
       return 'destructive'
     case 'rate_limited':
+    case 'detour':
     case 'shadow_flag':
       return 'warning'
     case 'gray_tagged':
@@ -247,6 +262,8 @@ export function decisionLabelKey(decision: string): string {
       return 'Gray tagged'
     case 'shadow_flag':
       return 'Shadow flag'
+    case 'detour':
+      return 'Tagged for routing'
     case 'block':
       return 'Jev blocked'
     case 'allow':
@@ -421,7 +438,7 @@ export function secondStageModeBadgeMeta(mode: RequestGuardSecondStageMode): {
   variant: 'destructive' | 'warning' | 'secondary'
 } {
   if (mode === 'enforce') {
-    return { labelKey: 'On · Blocking Active', variant: 'destructive' }
+    return { labelKey: 'Review actions active', variant: 'destructive' }
   }
   if (mode === 'shadow_async') {
     return { labelKey: 'Trial · Log Only (No Block)', variant: 'warning' }
@@ -503,6 +520,9 @@ export function buildPlainVerdictReason(
   }
 
   const ss = event.second_stage
+  if (ss?.decision === 'detour') {
+    return t('AI tagged this request for channel admission checks.')
+  }
   if (ss?.scores) {
     let topDim: RequestGuardDimensionMeta | null = null
     let topScore = -1

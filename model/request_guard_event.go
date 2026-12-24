@@ -42,7 +42,7 @@ type RequestGuardEvent struct {
 	IsEmpty502Fingerprint bool    `json:"is_empty_502_fingerprint" gorm:"column:is_empty_502_fingerprint;default:false"`
 	HasSecondStage        bool    `json:"has_second_stage" gorm:"default:false;index"`
 	SecondStageReviewer   string  `json:"second_stage_reviewer" gorm:"size:32;default:''"`
-	SecondStageDecision   string  `json:"second_stage_decision" gorm:"size:32;default:'';index"` // allow | shadow_flag | block
+	SecondStageDecision   string  `json:"second_stage_decision" gorm:"size:32;default:'';index"` // allow | shadow_flag | block | detour
 	SecondStageRiskLevel  string  `json:"second_stage_risk_level" gorm:"size:32;default:''"`
 	ScoreJailbreak        float64 `json:"score_jailbreak" gorm:"default:0"`
 	ScoreExplicitNSFW     float64 `json:"score_explicit_nsfw" gorm:"default:0"`
@@ -281,7 +281,7 @@ func SummarizeRequestGuardEventsByHashPrefixes(prefixes []string, startTime, end
 				s.BlockedEvents++
 			}
 			if r.HasSecondStage {
-				if r.SecondStageDecision == "shadow_flag" || r.SecondStageDecision == "block" {
+				if r.SecondStageDecision == "detour" || r.SecondStageDecision == "shadow_flag" || r.SecondStageDecision == "block" {
 					s.ShadowFlagEvents++
 				}
 				if strings.EqualFold(r.SecondStageRiskLevel, "block") {
@@ -373,12 +373,12 @@ func ListRequestGuardEvents(q RequestGuardEventQuery, startIdx, pageSize int) ([
 	}
 	switch strings.ToLower(strings.TrimSpace(q.Decision)) {
 	case "flagged":
-		tx = tx.Where("(decision IN ? OR (has_second_stage = ? AND second_stage_decision = ?))",
-			[]string{"blocked", "rate_limited"}, true, "shadow_flag")
+		tx = tx.Where("(decision IN ? OR (has_second_stage = ? AND second_stage_decision IN ?))",
+			[]string{"blocked", "rate_limited"}, true, []string{"shadow_flag", "detour"})
 	case "blocked", "rate_limited", "gray_tagged":
 		tx = tx.Where("decision = ?", strings.ToLower(strings.TrimSpace(q.Decision)))
 	case "shadow_flag":
-		tx = tx.Where("has_second_stage = ? AND second_stage_decision = ?", true, "shadow_flag")
+		tx = tx.Where("has_second_stage = ? AND second_stage_decision IN ?", true, []string{"shadow_flag", "detour"})
 	case "second_stage_block":
 		tx = tx.Where("has_second_stage = ? AND second_stage_decision = ?", true, "block")
 	case "risk_level_block":

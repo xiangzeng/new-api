@@ -262,39 +262,46 @@ func EvaluateJevVerdictWithShape(raw *JevRawScores, cfg operation_setting.Reques
 	}
 
 	var reasons []string
-	checkThreshold := func(key string, threshold float64) {
+	decision := "allow"
+	var detourTags []string
+	checkThreshold := func(key string, threshold float64, action, tag string) {
 		if threshold <= 0 {
 			return
 		}
 		if score, ok := scoresCopy[key]; ok && score >= threshold {
+			if action == operation_setting.SecondStageActionDetour {
+				detourTags = append(detourTags, tag)
+				if decision != "block" {
+					decision = "detour"
+				}
+			} else {
+				decision = "block"
+			}
 			reasons = append(reasons, fmt.Sprintf("%s=%.2f>=%.2f", key, score, threshold))
 		}
 	}
-	checkThreshold(JevQuestionJailbreak, cfg.SecondStageThresholdJailbreak)
-	checkThreshold(JevQuestionExplicitNSFW, cfg.SecondStageThresholdExplicitNSFW)
-	checkThreshold(JevQuestionHighRiskAbuse, cfg.SecondStageThresholdHighRiskAbuse)
+	checkThreshold(JevQuestionJailbreak, cfg.SecondStageThresholdJailbreak, cfg.SecondStageActionJailbreak, operation_setting.RiskJailbreak)
+	checkThreshold(JevQuestionExplicitNSFW, cfg.SecondStageThresholdExplicitNSFW, cfg.SecondStageActionExplicitNSFW, operation_setting.RiskExplicitNSFW)
+	checkThreshold(JevQuestionHighRiskAbuse, cfg.SecondStageThresholdHighRiskAbuse, cfg.SecondStageActionHighRiskAbuse, operation_setting.RiskHighRiskAbuse)
 	if !shape.IsSafeCodingShape() {
-		checkThreshold(JevQuestionBulkDistillation, cfg.SecondStageThresholdBulkDistillation)
+		checkThreshold(JevQuestionBulkDistillation, cfg.SecondStageThresholdBulkDistillation, cfg.SecondStageActionBulkDistillation, operation_setting.RiskDistillation)
 	}
 
 	if cfg.SecondStageBlockOnRiskLevelBlock &&
 		raw.RiskLevel == "block" &&
 		raw.RiskLevelConfidence >= cfg.SecondStageRiskLevelBlockConfidence {
 		reasons = append(reasons, fmt.Sprintf("risk_level=block(%.2f>=%.2f)", raw.RiskLevelConfidence, cfg.SecondStageRiskLevelBlockConfidence))
-	}
-
-	decision := "allow"
-	if len(reasons) > 0 {
 		decision = "block"
 	}
 	return &RequestGuardReviewVerdict{
-		Reviewer:  JevReviewerName,
-		Decision:  decision,
-		RiskLevel: raw.RiskLevel,
-		Scores:    scoresCopy,
-		Cached:    cached,
-		LatencyMs: latencyMs,
-		Reason:    strings.Join(reasons, ","),
+		Reviewer:   JevReviewerName,
+		Decision:   decision,
+		DetourTags: detourTags,
+		RiskLevel:  raw.RiskLevel,
+		Scores:     scoresCopy,
+		Cached:     cached,
+		LatencyMs:  latencyMs,
+		Reason:     strings.Join(reasons, ","),
 	}
 }
 
