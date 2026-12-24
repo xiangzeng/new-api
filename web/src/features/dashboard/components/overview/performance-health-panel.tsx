@@ -68,8 +68,16 @@ export function PerformanceHealthPanel() {
     () => metricsQuery.data?.data.models ?? [],
     [metricsQuery.data]
   )
+  const overall = metricsQuery.data?.data.overall
 
   const summary = useMemo(() => {
+    if (overall && Number.isFinite(overall.success_rate)) {
+      return {
+        avgLatencyMs: Math.round(overall.avg_latency_ms),
+        avgTps: overall.avg_tps,
+        successRate: overall.success_rate,
+      }
+    }
     return {
       avgLatencyMs: Math.round(
         simpleAverage(
@@ -85,7 +93,7 @@ export function PerformanceHealthPanel() {
       ),
       successRate: simpleAverage(models, 'success_rate', Number.isFinite),
     }
-  }, [models])
+  }, [models, overall])
 
   const topModels = useMemo(() => models.slice(0, TOP_MODEL_LIMIT), [models])
   const loading = metricsQuery.isLoading

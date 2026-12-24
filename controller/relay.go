@@ -1,6 +1,7 @@
 package controller
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"io"
@@ -337,11 +338,45 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
 		retryLogStr := fmt.Sprintf("重试：%s", strings.Trim(strings.Join(strings.Fields(fmt.Sprint(useChannel)), "->"), "[]"))
 		logger.LogInfo(c, retryLogStr)
 	}
-	if newAPIError != nil {
+	if newAPIError != nil && shouldRecordPerfMetricsFailure(c, newAPIError) {
 		gopool.Go(func() {
 			perfmetrics.RecordRelaySample(relayInfo, false, 0)
 		})
 	}
+}
+
+// shouldRecordPerfMetricsFailure 判断请求失败是否应计入性能健康（perf_metrics）的失败样本。
+// 被拒绝的请求（4xx 拒绝/参数错误/额度不足/违规拦截/模型不存在等）与客户端主动断开不计入失败，
+// 仅保留上游/网关 5xx、网络/读取错误及明确渠道故障。
+func shouldRecordPerfMetricsFailure(c *gin.Context, apiErr *types.NewAPIError) bool {
+	if apiErr == nil {
+		return false
+	}
+	if (c != nil && c.Request != nil && c.Request.Context().Err() != nil) || errors.Is(apiErr, context.Canceled) {
+		return false
+	}
+	code := apiErr.GetErrorCode()
+	if service.IsViolationFeeCode(code) || service.HasCSAMViolationMarker(apiErr) {
+		return false
+	}
+	switch code {
+	case types.ErrorCodeInvalidRequest,
+		types.ErrorCodeBadRequestBody,
+		types.ErrorCodeReadRequestBodyFailed,
+		types.ErrorCodeSensitiveWordsDetected,
+		types.ErrorCodePromptBlocked,
+		types.ErrorCodeAccessDenied,
+		types.ErrorCodeModelNotFound,
+		types.ErrorCodeModelPriceError,
+		types.ErrorCodeInsufficientUserQuota,
+		types.ErrorCodePreConsumeTokenQuotaFailed,
+		types.ErrorCodeTokenDailyQuotaExhausted:
+		return false
+	}
+	if !types.IsChannelError(apiErr) && apiErr.StatusCode >= http.StatusBadRequest && apiErr.StatusCode < http.StatusInternalServerError {
+		return false
+	}
+	return true
 }
 
 var upgrader = websocket.Upgrader{

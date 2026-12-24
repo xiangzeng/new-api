@@ -49,7 +49,18 @@ const (
 	RequestGuardMaxCustomRules           = 20
 	RequestGuardMaxCustomRuleRunes       = 240
 	DefaultSecondStageEvidenceTTLSeconds = 86400
+	MaxSecondStageEvidenceTTLSeconds     = 604800
+	DefaultSecondStageEvidenceMaxBytes   = 16384
+	MaxSecondStageEvidenceMaxBytes       = 16384
+	RequestGuardMaxEvidencePeerNodes     = 8
 )
+
+// RequestGuardEvidencePeerNode 跨节点取证查询/导出对端配置。
+// 使用 node_prefix 匹配节点名（如 "hk" 同时匹配 "hk-a"/"hk-b"，"us" 同时匹配 "us-a"/"us-b"）。
+type RequestGuardEvidencePeerNode struct {
+	NodePrefix string `json:"node_prefix"`
+	BaseURL    string `json:"base_url"`
+}
 
 // RequestGuardJevCustomRule 管理员维护的 Jev 判别知识库条目（热同步并联动缓存版本）。
 type RequestGuardJevCustomRule struct {
@@ -171,9 +182,11 @@ type RequestGuardConfig struct {
 	SecondStageFailClosedGroups          []string                    `json:"second_stage_fail_closed_groups"`           // enforce 下 Jev 异常时 fail-closed 分组
 	SecondStageFailClosedTokenIDs        []int                       `json:"second_stage_fail_closed_token_ids"`        // enforce 下 Jev 异常时 fail-closed 令牌
 	SecondStageFailClosedUserIDs         []int                       `json:"second_stage_fail_closed_user_ids"`         // enforce 下 Jev 异常时 fail-closed 用户
-	SecondStageEvidenceSamplingEnabled   bool                        `json:"second_stage_evidence_sampling_enabled"`    // 短期抽样取证开关（仅 Redis 临时存储，不入永久库）
-	SecondStageEvidenceTTLSeconds        int                         `json:"second_stage_evidence_ttl_seconds"`         // 抽样片段保留 TTL（秒，300-86400）
-	SecondStageCustomRules               []RequestGuardJevCustomRule `json:"second_stage_custom_rules"`                 // Jev 判别知识库规则（上限 20 条，热同步并联动缓存版本）
+	SecondStageEvidenceSamplingEnabled   bool                           `json:"second_stage_evidence_sampling_enabled"`    // 短期抽样取证开关（仅 Redis + 本地归档临时存储，不入永久库）
+	SecondStageEvidenceTTLSeconds        int                            `json:"second_stage_evidence_ttl_seconds"`         // 抽样片段保留 TTL（秒，300-604800）
+	SecondStageEvidenceMaxBytes          int                            `json:"second_stage_evidence_max_bytes"`           // 取证保留字节上限（0=自动对齐 max_excerpt_bytes，最高 16384）
+	SecondStageEvidencePeerNodes         []RequestGuardEvidencePeerNode `json:"second_stage_evidence_peer_nodes"`          // 跨节点取证查询/导出对端节点列表
+	SecondStageCustomRules               []RequestGuardJevCustomRule    `json:"second_stage_custom_rules"`                 // Jev 判别知识库规则（上限 20 条，热同步并联动缓存版本）
 }
 
 // CompiledSourcePolicy 预编译后的来源策略，热路径只读无锁访问。
@@ -611,6 +624,8 @@ func DefaultRequestGuardConfig() RequestGuardConfig {
 		SecondStageFailClosedUserIDs:         []int{},
 		SecondStageEvidenceSamplingEnabled:   false,
 		SecondStageEvidenceTTLSeconds:        DefaultSecondStageEvidenceTTLSeconds,
+		SecondStageEvidenceMaxBytes:          0,
+		SecondStageEvidencePeerNodes:         []RequestGuardEvidencePeerNode{},
 		SecondStageCustomRules:               []RequestGuardJevCustomRule{},
 	}
 }
@@ -765,9 +780,17 @@ func CompileRequestGuardConfig(cfg RequestGuardConfig) (*CompiledRequestGuardCon
 	}
 	if cfg.SecondStageEvidenceTTLSeconds == 0 {
 		cfg.SecondStageEvidenceTTLSeconds = DefaultSecondStageEvidenceTTLSeconds
-	} else if cfg.SecondStageEvidenceTTLSeconds < 300 || cfg.SecondStageEvidenceTTLSeconds > 86400 {
-		return nil, fmt.Errorf("second_stage_evidence_ttl_seconds must be in [300, 86400]")
+	} else if cfg.SecondStageEvidenceTTLSeconds < 300 || cfg.SecondStageEvidenceTTLSeconds > MaxSecondStageEvidenceTTLSeconds {
+		return nil, fmt.Errorf("second_stage_evidence_ttl_seconds must be in [300, %d]", MaxSecondStageEvidenceTTLSeconds)
 	}
+	if cfg.SecondStageEvidenceMaxBytes != 0 && (cfg.SecondStageEvidenceMaxBytes < 512 || cfg.SecondStageEvidenceMaxBytes > MaxSecondStageEvidenceMaxBytes) {
+		return nil, fmt.Errorf("second_stage_evidence_max_bytes must be 0 (auto) or in [512, %d]", MaxSecondStageEvidenceMaxBytes)
+	}
+	normalizedPeers, err := validateEvidencePeerNodes(cfg.SecondStageEvidencePeerNodes)
+	if err != nil {
+		return nil, err
+	}
+	cfg.SecondStageEvidencePeerNodes = normalizedPeers
 	if len(cfg.SecondStageCustomRules) > RequestGuardMaxCustomRules {
 		return nil, fmt.Errorf("second_stage_custom_rules exceeds max %d entries", RequestGuardMaxCustomRules)
 	}
@@ -980,4 +1003,92 @@ func normalizeLowerSet(items []string) map[string]bool {
 		}
 	}
 	return res
+}
+
+func validateEvidencePeerNodes(in []RequestGuardEvidencePeerNode) ([]RequestGuardEvidencePeerNode, error) {
+	if len(in) > RequestGuardMaxEvidencePeerNodes {
+		return nil, fmt.Errorf("second_stage_evidence_peer_nodes exceeds max %d entries", RequestGuardMaxEvidencePeerNodes)
+	}
+	out := make([]RequestGuardEvidencePeerNode, 0, len(in))
+	seen := make(map[string]struct{}, len(in))
+	for i, item := range in {
+		prefix := strings.ToLower(strings.TrimSpace(item.NodePrefix))
+		baseURL := strings.TrimRight(strings.TrimSpace(item.BaseURL), "/")
+		if prefix == "" && baseURL == "" {
+			continue
+		}
+		if prefix == "" || len(prefix) > 64 {
+			return nil, fmt.Errorf("second_stage_evidence_peer_nodes[%d]: node_prefix must be 1..64 characters", i)
+		}
+		if !strings.HasPrefix(baseURL, "https://") && !strings.HasPrefix(baseURL, "http://") {
+			return nil, fmt.Errorf("second_stage_evidence_peer_nodes[%d]: base_url must start with https:// or http://", i)
+		}
+		if u, err := url.Parse(baseURL); err != nil || u.Host == "" {
+			return nil, fmt.Errorf("second_stage_evidence_peer_nodes[%d]: invalid base_url %q", i, baseURL)
+		}
+		if _, dup := seen[prefix]; dup {
+			continue
+		}
+		seen[prefix] = struct{}{}
+		out = append(out, RequestGuardEvidencePeerNode{
+			NodePrefix: prefix,
+			BaseURL:    baseURL,
+		})
+	}
+	return out, nil
+}
+
+// ResolveRequestGuardEvidenceMaxBytes 解析取证保留片段字节上限。
+// 默认 0 时自动对齐 min(max_excerpt_bytes, 16384)；显式配置时不超过 16384 且不超过 max_excerpt_bytes。
+func ResolveRequestGuardEvidenceMaxBytes(cfg RequestGuardConfig) int {
+	jevMax := cfg.MaxExcerptBytes
+	if jevMax <= 0 {
+		jevMax = DefaultSecondStageEvidenceMaxBytes
+	}
+	limit := jevMax
+	if cfg.SecondStageEvidenceMaxBytes > 0 {
+		limit = cfg.SecondStageEvidenceMaxBytes
+		if limit > jevMax {
+			limit = jevMax
+		}
+	}
+	if limit > MaxSecondStageEvidenceMaxBytes {
+		limit = MaxSecondStageEvidenceMaxBytes
+	}
+	if limit < 512 {
+		limit = 512
+	}
+	return limit
+}
+
+// GetEffectiveEvidencePeerNodes 返回跨节点取证对端列表：
+// 优先使用配置中的 second_stage_evidence_peer_nodes；为空时回落环境变量 REQUEST_GUARD_EVIDENCE_PEERS
+// （格式：hk=https://relayaicheap.com,us=https://us.relayaicheap.com）。
+func GetEffectiveEvidencePeerNodes(cfg RequestGuardConfig) []RequestGuardEvidencePeerNode {
+	if len(cfg.SecondStageEvidencePeerNodes) > 0 {
+		out := make([]RequestGuardEvidencePeerNode, len(cfg.SecondStageEvidencePeerNodes))
+		copy(out, cfg.SecondStageEvidencePeerNodes)
+		return out
+	}
+	raw := strings.TrimSpace(os.Getenv("REQUEST_GUARD_EVIDENCE_PEERS"))
+	if raw == "" {
+		return nil
+	}
+	parts := strings.Split(raw, ",")
+	parsed := make([]RequestGuardEvidencePeerNode, 0, len(parts))
+	for _, part := range parts {
+		kv := strings.SplitN(strings.TrimSpace(part), "=", 2)
+		if len(kv) != 2 {
+			continue
+		}
+		parsed = append(parsed, RequestGuardEvidencePeerNode{
+			NodePrefix: kv[0],
+			BaseURL:    kv[1],
+		})
+	}
+	validated, err := validateEvidencePeerNodes(parsed)
+	if err != nil {
+		return nil
+	}
+	return validated
 }

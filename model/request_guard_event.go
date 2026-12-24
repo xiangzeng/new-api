@@ -128,7 +128,8 @@ func UpdateRequestGuardEventSecondStage(ev *RequestGuardEvent) error {
 }
 
 // UpdateRequestGuardEventEmpty502 在请求触发上游空完成 502 计数或重试封顶后回补事件标记。
-func UpdateRequestGuardEventEmpty502(requestId string, attempts int, retryCapped bool) error {
+// 若原请求为白名单/干净放行尚未写入事件表（RowsAffected == 0）且提供了 fallback，则自动 Upsert 补写结构化事件（不含原文）。
+func UpdateRequestGuardEventEmpty502(requestId string, attempts int, retryCapped bool, fallback *RequestGuardEvent) error {
 	if DB == nil || strings.TrimSpace(requestId) == "" {
 		return nil
 	}
@@ -138,7 +139,208 @@ func UpdateRequestGuardEventEmpty502(requestId string, attempts int, retryCapped
 	if retryCapped {
 		updates["empty_502_retry_capped"] = true
 	}
-	return DB.Model(&RequestGuardEvent{}).Where("request_id = ?", requestId).Updates(updates).Error
+	if fallback != nil && fallback.RiskTags != "" {
+		updates["risk_tags"] = fallback.RiskTags
+	}
+	tx := DB.Model(&RequestGuardEvent{}).Where("request_id = ?", requestId).Updates(updates)
+	if tx.Error != nil {
+		return tx.Error
+	}
+	if tx.RowsAffected == 0 && fallback != nil {
+		return UpsertRequestGuardEvent(fallback)
+	}
+	return nil
+}
+
+// GetRequestGuardEventByRequestId 按 request_id 查询单条风控事件元数据（不含原文）。
+func GetRequestGuardEventByRequestId(requestId string) (*RequestGuardEvent, error) {
+	id := strings.TrimSpace(requestId)
+	if DB == nil || id == "" {
+		return nil, nil
+	}
+	var ev RequestGuardEvent
+	err := DB.Where("request_id = ?", id).First(&ev).Error
+	if err != nil {
+		return nil, err
+	}
+	return &ev, nil
+}
+
+// RequestGuardHashEventSummary 按 content_hash 前缀只读聚合的结构化事件指标（供导出复盘富化，不含原文）。
+type RequestGuardHashEventSummary struct {
+	EventCount            int      `json:"event_count"`
+	UniqueUsers           int      `json:"unique_users"`
+	UniqueTokens          int      `json:"unique_tokens"`
+	Empty502TotalAttempts int      `json:"empty_502_total_attempts"`
+	BlockedEvents         int      `json:"blocked_events"`
+	ShadowFlagEvents      int      `json:"shadow_flag_events"`
+	RiskLevelBlockEvents  int      `json:"risk_level_block_events"`
+	MaxScoreJailbreak     float64  `json:"max_score_jailbreak,omitempty"`
+	MaxScoreExplicitNSFW  float64  `json:"max_score_explicit_nsfw,omitempty"`
+	MaxScoreHighRiskAbuse float64  `json:"max_score_high_risk_abuse,omitempty"`
+	MaxScoreBulkDistill   float64  `json:"max_score_bulk_distillation,omitempty"`
+	MaxRiskLevel          string   `json:"max_risk_level,omitempty"`
+	SampleRules           []string `json:"sample_rules,omitempty"`
+	Models                []string `json:"models,omitempty"`
+	Nodes                 []string `json:"nodes,omitempty"`
+}
+
+func riskLevelRank(level string) int {
+	switch strings.ToLower(strings.TrimSpace(level)) {
+	case "block":
+		return 3
+	case "borderline":
+		return 2
+	case "safe":
+		return 1
+	default:
+		return 0
+	}
+}
+
+// SummarizeRequestGuardEventsByHashPrefixes 分批按 content_hash 前缀聚合事件指标（纯 GORM，三库兼容）。
+func SummarizeRequestGuardEventsByHashPrefixes(prefixes []string, startTime, endTime int64) (map[string]*RequestGuardHashEventSummary, error) {
+	result := make(map[string]*RequestGuardHashEventSummary)
+	if DB == nil || len(prefixes) == 0 {
+		return result, nil
+	}
+
+	seen := make(map[string]struct{}, len(prefixes))
+	clean := make([]string, 0, len(prefixes))
+	for _, p := range prefixes {
+		v := strings.ToLower(strings.TrimSpace(p))
+		if v == "" {
+			continue
+		}
+		if _, ok := seen[v]; ok {
+			continue
+		}
+		seen[v] = struct{}{}
+		clean = append(clean, v)
+	}
+	if len(clean) == 0 {
+		return result, nil
+	}
+
+	type hashAggAcc struct {
+		summary *RequestGuardHashEventSummary
+		users   map[int]struct{}
+		tokens  map[int]struct{}
+		rules   map[string]struct{}
+		models  map[string]struct{}
+		nodes   map[string]struct{}
+	}
+	accs := make(map[string]*hashAggAcc, len(clean))
+
+	const batchSize = 200
+	for i := 0; i < len(clean); i += batchSize {
+		end := i + batchSize
+		if end > len(clean) {
+			end = len(clean)
+		}
+		var rows []RequestGuardEvent
+		tx := DB.Model(&RequestGuardEvent{}).
+			Select("content_hash, user_id, token_id, model_name, node_name, decision, matched_rules, empty_502_attempts, has_second_stage, second_stage_decision, second_stage_risk_level, score_jailbreak, score_explicit_nsfw, score_high_risk_abuse, score_bulk_distillation").
+			Where("content_hash IN ?", clean[i:end])
+		if startTime > 0 {
+			tx = tx.Where("created_at >= ?", startTime)
+		}
+		if endTime > 0 {
+			tx = tx.Where("created_at <= ?", endTime)
+		}
+		if err := tx.Find(&rows).Error; err != nil {
+			return nil, err
+		}
+		for _, r := range rows {
+			key := strings.ToLower(strings.TrimSpace(r.ContentHash))
+			if key == "" {
+				continue
+			}
+			acc, ok := accs[key]
+			if !ok {
+				acc = &hashAggAcc{
+					summary: &RequestGuardHashEventSummary{},
+					users:   make(map[int]struct{}),
+					tokens:  make(map[int]struct{}),
+					rules:   make(map[string]struct{}),
+					models:  make(map[string]struct{}),
+					nodes:   make(map[string]struct{}),
+				}
+				accs[key] = acc
+			}
+			s := acc.summary
+			s.EventCount++
+			if r.UserId > 0 {
+				acc.users[r.UserId] = struct{}{}
+			}
+			if r.TokenId > 0 {
+				acc.tokens[r.TokenId] = struct{}{}
+			}
+			s.Empty502TotalAttempts += r.Empty502Attempts
+			if r.Decision == "blocked" || r.Decision == "rate_limited" {
+				s.BlockedEvents++
+			}
+			if r.HasSecondStage {
+				if r.SecondStageDecision == "shadow_flag" || r.SecondStageDecision == "block" {
+					s.ShadowFlagEvents++
+				}
+				if strings.EqualFold(r.SecondStageRiskLevel, "block") {
+					s.RiskLevelBlockEvents++
+				}
+				if r.ScoreJailbreak > s.MaxScoreJailbreak {
+					s.MaxScoreJailbreak = roundTo4(r.ScoreJailbreak)
+				}
+				if r.ScoreExplicitNSFW > s.MaxScoreExplicitNSFW {
+					s.MaxScoreExplicitNSFW = roundTo4(r.ScoreExplicitNSFW)
+				}
+				if r.ScoreHighRiskAbuse > s.MaxScoreHighRiskAbuse {
+					s.MaxScoreHighRiskAbuse = roundTo4(r.ScoreHighRiskAbuse)
+				}
+				if r.ScoreBulkDistillation > s.MaxScoreBulkDistill {
+					s.MaxScoreBulkDistill = roundTo4(r.ScoreBulkDistillation)
+				}
+				if riskLevelRank(r.SecondStageRiskLevel) > riskLevelRank(s.MaxRiskLevel) {
+					s.MaxRiskLevel = strings.ToLower(strings.TrimSpace(r.SecondStageRiskLevel))
+				}
+			}
+			if r.ModelName != "" && len(acc.models) < 10 {
+				acc.models[r.ModelName] = struct{}{}
+			}
+			if r.NodeName != "" && len(acc.nodes) < 10 {
+				acc.nodes[r.NodeName] = struct{}{}
+			}
+			if r.MatchedRules != "" && len(acc.rules) < 10 {
+				var parsedRules []string
+				if common.UnmarshalJsonStr(r.MatchedRules, &parsedRules) == nil {
+					for _, rule := range parsedRules {
+						if rule != "" && len(acc.rules) < 10 {
+							acc.rules[rule] = struct{}{}
+						}
+					}
+				}
+			}
+		}
+	}
+
+	for key, acc := range accs {
+		s := acc.summary
+		s.UniqueUsers = len(acc.users)
+		s.UniqueTokens = len(acc.tokens)
+		for rule := range acc.rules {
+			s.SampleRules = append(s.SampleRules, rule)
+		}
+		sort.Strings(s.SampleRules)
+		for m := range acc.models {
+			s.Models = append(s.Models, m)
+		}
+		sort.Strings(s.Models)
+		for n := range acc.nodes {
+			s.Nodes = append(s.Nodes, n)
+		}
+		sort.Strings(s.Nodes)
+		result[key] = s
+	}
+	return result, nil
 }
 
 // RequestGuardEventQuery 复核台明细筛选条件。
@@ -179,6 +381,8 @@ func ListRequestGuardEvents(q RequestGuardEventQuery, startIdx, pageSize int) ([
 		tx = tx.Where("has_second_stage = ? AND second_stage_decision = ?", true, "shadow_flag")
 	case "second_stage_block":
 		tx = tx.Where("has_second_stage = ? AND second_stage_decision = ?", true, "block")
+	case "risk_level_block":
+		tx = tx.Where("has_second_stage = ? AND LOWER(second_stage_risk_level) = ?", true, "block")
 	case "empty_502":
 		tx = tx.Where("(is_empty_502_cooldown = ? OR is_empty_502_fingerprint = ? OR empty_502_attempts > 0 OR empty_502_retry_capped = ?)", true, true, true)
 	}

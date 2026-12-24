@@ -368,14 +368,23 @@ func TestRequestGuardOverviewEventsQuickActionAndJevTest(t *testing.T) {
 	}
 	assert.ElementsMatch(t, []string{"req-block-1", "req-shadow-2", "req-cool-3"}, gotIDs)
 
-	// 8. GET /api/request_guard/events/:request_id/evidence 权限校验与空样本返回
-	wEvDeny := httptest.NewRecorder()
-	cEvDeny, _ := gin.CreateTestContext(wEvDeny)
-	cEvDeny.Params = gin.Params{{Key: "request_id", Value: "req-block-1"}}
-	cEvDeny.Request = httptest.NewRequest(http.MethodGet, "/api/request_guard/events/req-block-1/evidence", nil)
-	cEvDeny.Set("role", common.RoleAdminUser)
-	GetRequestGuardEventEvidence(cEvDeny)
-	assert.Contains(t, wEvDeny.Body.String(), `"success":false`)
+	// 8. GET /api/request_guard/events/:request_id/evidence 权限校验（普通用户拒绝，普通管理员与 Root 均可查看）
+	wEvUserDeny := httptest.NewRecorder()
+	cEvUserDeny, _ := gin.CreateTestContext(wEvUserDeny)
+	cEvUserDeny.Params = gin.Params{{Key: "request_id", Value: "req-block-1"}}
+	cEvUserDeny.Request = httptest.NewRequest(http.MethodGet, "/api/request_guard/events/req-block-1/evidence", nil)
+	cEvUserDeny.Set("role", common.RoleCommonUser)
+	GetRequestGuardEventEvidence(cEvUserDeny)
+	assert.Contains(t, wEvUserDeny.Body.String(), `"success":false`)
+
+	wEvAdmin := httptest.NewRecorder()
+	cEvAdmin, _ := gin.CreateTestContext(wEvAdmin)
+	cEvAdmin.Params = gin.Params{{Key: "request_id", Value: "req-block-1"}}
+	cEvAdmin.Request = httptest.NewRequest(http.MethodGet, "/api/request_guard/events/req-block-1/evidence", nil)
+	cEvAdmin.Set("role", common.RoleAdminUser)
+	GetRequestGuardEventEvidence(cEvAdmin)
+	require.Equal(t, http.StatusOK, wEvAdmin.Code)
+	assert.Contains(t, wEvAdmin.Body.String(), `"success":true`)
 
 	wEvRoot := httptest.NewRecorder()
 	cEvRoot, _ := gin.CreateTestContext(wEvRoot)
@@ -395,4 +404,129 @@ func TestRequestGuardOverviewEventsQuickActionAndJevTest(t *testing.T) {
 	require.True(t, evSampleResp.Success)
 	assert.False(t, evSampleResp.Data.Available)
 	assert.False(t, evSampleResp.Data.SamplingEnabled)
+
+	// 9. 新配置校验：TTL 支持 7 天（604800），拒绝 604801；max_bytes 支持 16384，拒绝 32768；peer_nodes 校验
+	badTTL := performRequestGuardConfigUpdate(t, `{"second_stage_evidence_ttl_seconds":604801}`)
+	assert.Equal(t, false, badTTL["success"])
+	badMax := performRequestGuardConfigUpdate(t, `{"second_stage_evidence_max_bytes":32768}`)
+	assert.Equal(t, false, badMax["success"])
+	badPeer := performRequestGuardConfigUpdate(t, `{"second_stage_evidence_peer_nodes":[{"node_prefix":"us","base_url":"ftp://bad"}]}`)
+	assert.Equal(t, false, badPeer["success"])
+
+	okEvidenceCfg := performRequestGuardConfigUpdate(t, `{
+		"second_stage_evidence_sampling_enabled": true,
+		"second_stage_evidence_ttl_seconds": 604800,
+		"second_stage_evidence_max_bytes": 16384,
+		"second_stage_evidence_peer_nodes": [{"node_prefix":"us","base_url":"https://us.relayaicheap.com/"}]
+	}`)
+	require.Equal(t, true, okEvidenceCfg["success"], okEvidenceCfg["message"])
+	assert.Equal(t, 604800, operation_setting.GetRequestGuardConfig().Config.SecondStageEvidenceTTLSeconds)
+	assert.Equal(t, 16384, operation_setting.GetRequestGuardConfig().Config.SecondStageEvidenceMaxBytes)
+	require.Len(t, operation_setting.GetRequestGuardConfig().Config.SecondStageEvidencePeerNodes, 1)
+	assert.Equal(t, "https://us.relayaicheap.com", operation_setting.GetRequestGuardConfig().Config.SecondStageEvidencePeerNodes[0].BaseURL)
+
+	// 10. decision=risk_level_block 筛选（含 decision=allow 但 risk_level=block 的漏网样本）
+	require.NoError(t, model.UpsertRequestGuardEvent(&model.RequestGuardEvent{
+		RequestId:            "req-rl-block-only",
+		CreatedAt:            now - 10,
+		UserId:               105,
+		Username:             "eve",
+		TokenId:              505,
+		UseGroup:             "default",
+		ModelName:            "claude-opus-5-5",
+		Protocol:             "claude",
+		Decision:             service.RequestGuardDecisionGrayTagged,
+		Mode:                 "enforce",
+		RiskTags:             `["non_stream_single_turn_no_tools"]`,
+		Shape:                `{"parsed":true,"stream":false,"message_count":1}`,
+		HasSecondStage:       true,
+		SecondStageReviewer:  "jev",
+		SecondStageDecision:  "allow",
+		SecondStageRiskLevel: "block",
+		ScoreHighRiskAbuse:   0.62,
+	}))
+	wRL := httptest.NewRecorder()
+	cRL, _ := gin.CreateTestContext(wRL)
+	cRL.Request = httptest.NewRequest(http.MethodGet, "/api/request_guard/events?range=24h&decision=risk_level_block", nil)
+	cRL.Set("role", common.RoleAdminUser)
+	GetRequestGuardEvents(cRL)
+	require.Equal(t, http.StatusOK, wRL.Code)
+	var rlResp struct {
+		Success bool `json:"success"`
+		Data    struct {
+			Total int                        `json:"total"`
+			Items []requestGuardEventItemDTO `json:"items"`
+		} `json:"data"`
+	}
+	require.NoError(t, json.Unmarshal(wRL.Body.Bytes(), &rlResp))
+	require.True(t, rlResp.Success)
+	require.Equal(t, 3, rlResp.Data.Total) // req-block-1, req-shadow-2, req-rl-block-only
+
+	// 11. GET /api/request_guard/evidence/export 权限校验（普通用户拒绝，普通管理员与 Root 均可导出）与 json/jsonl 输出
+	wExpUserDeny := httptest.NewRecorder()
+	cExpUserDeny, _ := gin.CreateTestContext(wExpUserDeny)
+	cExpUserDeny.Request = httptest.NewRequest(http.MethodGet, "/api/request_guard/evidence/export?range=24h&format=json&include_peers=false", nil)
+	cExpUserDeny.Set("role", common.RoleCommonUser)
+	ExportRequestGuardEvidence(cExpUserDeny)
+	assert.Contains(t, wExpUserDeny.Body.String(), `"success":false`)
+
+	wExpAdmin := httptest.NewRecorder()
+	cExpAdmin, _ := gin.CreateTestContext(wExpAdmin)
+	cExpAdmin.Request = httptest.NewRequest(http.MethodGet, "/api/request_guard/evidence/export?range=24h&format=json&include_peers=false", nil)
+	cExpAdmin.Set("role", common.RoleAdminUser)
+	ExportRequestGuardEvidence(cExpAdmin)
+	require.Equal(t, http.StatusOK, wExpAdmin.Code)
+	assert.Contains(t, wExpAdmin.Body.String(), `"success":true`)
+
+	wExpJSON := httptest.NewRecorder()
+	cExpJSON, _ := gin.CreateTestContext(wExpJSON)
+	cExpJSON.Request = httptest.NewRequest(http.MethodGet, "/api/request_guard/evidence/export?range=24h&format=json&include_peers=false", nil)
+	cExpJSON.Set("role", common.RoleRootUser)
+	ExportRequestGuardEvidence(cExpJSON)
+	require.Equal(t, http.StatusOK, wExpJSON.Code)
+	assert.Contains(t, wExpJSON.Body.String(), `"success":true`)
+
+	wExpJSONL := httptest.NewRecorder()
+	cExpJSONL, _ := gin.CreateTestContext(wExpJSONL)
+	cExpJSONL.Request = httptest.NewRequest(http.MethodGet, "/api/request_guard/evidence/export?range=24h&format=jsonl&include_peers=false", nil)
+	cExpJSONL.Set("role", common.RoleRootUser)
+	ExportRequestGuardEvidence(cExpJSONL)
+	require.Equal(t, http.StatusOK, wExpJSONL.Code)
+	assert.Contains(t, wExpJSONL.Header().Get("Content-Type"), "application/x-ndjson")
+
+	// 12. 内部 Peer 接口 HMAC 签名校验（未签名 401，签名合法 200）
+	prevSecret := common.SessionSecret
+	common.SessionSecret = "test-controller-peer-secret-123456"
+	t.Cleanup(func() { common.SessionSecret = prevSecret })
+
+	peerRouter := gin.New()
+	peerGroup := peerRouter.Group("/api/internal/request_guard/evidence")
+	peerGroup.Use(func(c *gin.Context) {
+		if err := service.VerifyRequestGuardPeerSignature(c.Request, time.Now()); err != nil {
+			c.AbortWithStatusJSON(http.StatusUnauthorized, gin.H{"success": false, "message": err.Error()})
+			return
+		}
+		c.Next()
+	})
+	peerGroup.GET("/export", ExportRequestGuardPeerEvidence)
+	peerGroup.GET("/by_request/:request_id", GetRequestGuardPeerEvidenceByRequest)
+
+	wPeerDeny := httptest.NewRecorder()
+	rPeerDeny := httptest.NewRequest(http.MethodGet, "/api/internal/request_guard/evidence/export", nil)
+	peerRouter.ServeHTTP(wPeerDeny, rPeerDeny)
+	assert.Equal(t, http.StatusUnauthorized, wPeerDeny.Code)
+
+	wPeerOK := httptest.NewRecorder()
+	rPeerOK := httptest.NewRequest(http.MethodGet, "/api/internal/request_guard/evidence/export", nil)
+	require.NoError(t, service.SignRequestGuardPeerRequest(rPeerOK, time.Now()))
+	peerRouter.ServeHTTP(wPeerOK, rPeerOK)
+	assert.Equal(t, http.StatusOK, wPeerOK.Code)
+	assert.Contains(t, wPeerOK.Body.String(), `"success":true`)
+
+	wPeerByReq := httptest.NewRecorder()
+	rPeerByReq := httptest.NewRequest(http.MethodGet, "/api/internal/request_guard/evidence/by_request/req-block-1", nil)
+	require.NoError(t, service.SignRequestGuardPeerRequest(rPeerByReq, time.Now()))
+	peerRouter.ServeHTTP(wPeerByReq, rPeerByReq)
+	assert.Equal(t, http.StatusOK, wPeerByReq.Code)
+	assert.Contains(t, wPeerByReq.Body.String(), `"success":true`)
 }

@@ -31,7 +31,10 @@ import {
   getSuccessRateDotClass,
   getSuccessRateTextClass,
 } from '@/features/performance-metrics/lib/format'
-import type { PerfModelSummary } from '@/features/performance-metrics/types'
+import type {
+  PerfModelSummary,
+  PerfOverallSummary,
+} from '@/features/performance-metrics/types'
 import { cn } from '@/lib/utils'
 
 const PERFORMANCE_WINDOW_HOURS = 24
@@ -64,7 +67,18 @@ function simpleAverage(
   return count > 0 ? total / count : Number.NaN
 }
 
-function buildPerformanceSummary(rows: PerfModelSummary[]): PerformanceSummary {
+function buildPerformanceSummary(
+  rows: PerfModelSummary[],
+  overall?: PerfOverallSummary
+): PerformanceSummary {
+  if (overall && Number.isFinite(overall.success_rate)) {
+    return {
+      totalRequests: rows.length,
+      avgLatencyMs: Math.round(overall.avg_latency_ms),
+      avgTps: overall.avg_tps,
+      successRate: overall.success_rate,
+    }
+  }
   return {
     totalRequests: rows.length,
     avgLatencyMs: Math.round(
@@ -96,7 +110,11 @@ export function PerformanceOverview() {
     () => metricsQuery.data?.data.models ?? [],
     [metricsQuery.data]
   )
-  const summary = useMemo(() => buildPerformanceSummary(models), [models])
+  const overall = metricsQuery.data?.data.overall
+  const summary = useMemo(
+    () => buildPerformanceSummary(models, overall),
+    [models, overall]
+  )
   const topModels = useMemo(() => models.slice(0, TOP_MODEL_LIMIT), [models])
   const loading = metricsQuery.isLoading
   const hasData = models.length > 0

@@ -396,9 +396,18 @@ func SetApiRouter(router *gin.Engine) {
 			requestGuardRoute.PUT("/config", middleware.RootAuth(), controller.UpdateRequestGuardConfig)
 			requestGuardRoute.GET("/overview", controller.GetRequestGuardOverview)
 			requestGuardRoute.GET("/events", controller.GetRequestGuardEvents)
-			requestGuardRoute.GET("/events/:request_id/evidence", middleware.RootAuth(), controller.GetRequestGuardEventEvidence)
+			requestGuardRoute.GET("/events/:request_id/evidence", controller.GetRequestGuardEventEvidence)
+			requestGuardRoute.GET("/evidence/export", controller.ExportRequestGuardEvidence)
 			requestGuardRoute.POST("/jev/test", controller.TestRequestGuardJev)
 			requestGuardRoute.POST("/quick_action", middleware.RootAuth(), controller.QuickActionRequestGuard)
+		}
+
+		// 内部跨节点取证同步路由（HMAC-SHA256 双向共享密钥鉴权，单跳防环）
+		internalGuardRoute := apiRouter.Group("/internal/request_guard/evidence")
+		internalGuardRoute.Use(middleware.RequestGuardPeerAuth())
+		{
+			internalGuardRoute.GET("/by_request/:request_id", controller.GetRequestGuardPeerEvidenceByRequest)
+			internalGuardRoute.GET("/export", controller.ExportRequestGuardPeerEvidence)
 		}
 
 		invitationRoute := apiRouter.Group("/invitation")

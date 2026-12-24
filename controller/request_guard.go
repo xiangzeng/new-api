@@ -165,6 +165,9 @@ func UpdateRequestGuardConfig(c *gin.Context) {
 		"jev_api_key_action":        keyAction,
 		"jev_providers_action":      providersAction,
 		"evidence_sampling_enabled": compiled.Config.SecondStageEvidenceSamplingEnabled,
+		"evidence_ttl_seconds":      compiled.Config.SecondStageEvidenceTTLSeconds,
+		"evidence_max_bytes":        compiled.Config.SecondStageEvidenceMaxBytes,
+		"evidence_peer_nodes":       len(compiled.Config.SecondStageEvidencePeerNodes),
 		"custom_rules_count":        len(compiled.Config.SecondStageCustomRules),
 	})
 	latestCfg := operation_setting.GetRequestGuardConfig().Config
@@ -197,6 +200,8 @@ func resolveRequestGuardTimeRange(c *gin.Context) (int64, int64, string) {
 		dur = time.Hour
 	case "6h":
 		dur = 6 * time.Hour
+	case "3d":
+		dur = 3 * 24 * time.Hour
 	case "7d":
 		dur = 7 * 24 * time.Hour
 	case "30d":
@@ -574,10 +579,10 @@ func QuickActionRequestGuard(c *gin.Context) {
 }
 
 // GetRequestGuardEventEvidence GET /api/request_guard/events/:request_id/evidence
-// 仅超级管理员可查看；从本机 Redis 读取短期抽样片段（TTL 自动销毁，不入永久库）。
+// 管理员（含普通管理员与超级管理员）可查看；先查本机 Redis / 本地短期归档，未命中时单跳透明拉取对端节点（绝不写入永久库）。
 func GetRequestGuardEventEvidence(c *gin.Context) {
-	if c.GetInt("role") < common.RoleRootUser {
-		common.ApiErrorMsg(c, "仅超级管理员可查看抽样取证片段")
+	if c.GetInt("role") < common.RoleAdminUser {
+		common.ApiErrorMsg(c, "仅管理员可查看抽样取证片段")
 		return
 	}
 	requestID := strings.TrimSpace(c.Param("request_id"))
@@ -586,16 +591,123 @@ func GetRequestGuardEventEvidence(c *gin.Context) {
 		return
 	}
 	cfg := operation_setting.GetRequestGuardConfig().Config
-	sample, found, err := service.GetRequestGuardEvidenceSample(c.Request.Context(), requestID)
+	res := service.GetRequestGuardEvidenceSampleResolved(c.Request.Context(), requestID, true)
+	payload := gin.H{
+		"available":        res.Found,
+		"sampling_enabled": cfg.SecondStageEvidenceSamplingEnabled,
+		"current_node":     common.NodeName,
+		"resolved_node":    res.ResolvedNode,
+		"from_peer":        res.FromPeer,
+		"sample":           res.Sample,
+	}
+	if res.PeerError != "" {
+		payload["peer_error"] = res.PeerError
+	}
+	common.ApiSuccess(c, payload)
+}
+
+func parseEvidenceExportOptions(c *gin.Context, defaultIncludePeers bool) service.RequestGuardEvidenceExportOptions {
+	startTs, endTs, _ := resolveRequestGuardTimeRange(c)
+	var reasons []string
+	if raw := strings.TrimSpace(c.Query("reason")); raw != "" {
+		for _, part := range strings.Split(raw, ",") {
+			v := strings.TrimSpace(part)
+			if v != "" {
+				reasons = append(reasons, v)
+			}
+		}
+	}
+	includePeers := defaultIncludePeers
+	if raw := strings.ToLower(strings.TrimSpace(c.Query("include_peers"))); raw != "" {
+		includePeers = raw == "1" || raw == "true" || raw == "yes"
+	}
+	limit, _ := strconv.Atoi(strings.TrimSpace(c.Query("limit")))
+	if limit <= 0 {
+		limit = service.DefaultEvidenceExportLimit
+	}
+	if limit > service.MaxEvidenceExportLimit {
+		limit = service.MaxEvidenceExportLimit
+	}
+	return service.RequestGuardEvidenceExportOptions{
+		StartTime:    startTs,
+		EndTime:      endTs,
+		Reasons:      reasons,
+		IncludePeers: includePeers,
+		Limit:        limit,
+	}
+}
+
+// ExportRequestGuardEvidence GET /api/request_guard/evidence/export
+// 管理员（含普通管理员与超级管理员）可导出；合并本机与对端节点的去重脱敏取证样本（可选 jsonl/json，默认 jsonl）。
+func ExportRequestGuardEvidence(c *gin.Context) {
+	if c.GetInt("role") < common.RoleAdminUser {
+		common.ApiErrorMsg(c, "仅管理员可导出抽样取证样本")
+		return
+	}
+	opts := parseEvidenceExportOptions(c, true)
+	result, err := service.ExportRequestGuardEvidence(c.Request.Context(), opts)
+	if err != nil {
+		common.ApiError(c, err)
+		return
+	}
+	format := strings.ToLower(strings.TrimSpace(c.Query("format")))
+	if format == "" {
+		format = "jsonl"
+	}
+	if format == "json" {
+		common.ApiSuccess(c, result)
+		return
+	}
+	filename := fmt.Sprintf("request-guard-evidence-%s.jsonl", time.Now().UTC().Format("20060102-150405"))
+	c.Header("Content-Type", "application/x-ndjson; charset=utf-8")
+	c.Header("Content-Disposition", fmt.Sprintf(`attachment; filename="%s"`, filename))
+	c.Header("X-Evidence-Export-Total", strconv.Itoa(result.Total))
+	if len(result.NodesQueried) > 0 {
+		c.Header("X-Evidence-Export-Nodes", strings.Join(result.NodesQueried, ","))
+	}
+	if len(result.Warnings) > 0 {
+		c.Header("X-Evidence-Export-Warnings", strings.Join(result.Warnings, " | "))
+	}
+	c.Status(200)
+	_ = service.EncodeEvidenceJSONL(c.Writer, result.Items)
+}
+
+// GetRequestGuardPeerEvidenceByRequest GET /api/internal/request_guard/evidence/by_request/:request_id
+// 内部对等只读接口（HMAC-SHA256 鉴权，强制单跳不二次转发）。
+func GetRequestGuardPeerEvidenceByRequest(c *gin.Context) {
+	requestID := strings.TrimSpace(c.Param("request_id"))
+	if requestID == "" || len(requestID) > 64 {
+		common.ApiErrorMsg(c, "invalid request_id")
+		return
+	}
+	contentHash := strings.TrimSpace(c.Query("content_hash"))
+	sample, found, err := service.GetLocalRequestGuardEvidenceByRequest(c.Request.Context(), requestID, contentHash)
 	if err != nil {
 		common.ApiError(c, err)
 		return
 	}
 	common.ApiSuccess(c, gin.H{
-		"available":        found,
-		"sampling_enabled": cfg.SecondStageEvidenceSamplingEnabled,
-		"current_node":     common.NodeName,
-		"sample":           sample,
+		"available":    found,
+		"current_node": common.NodeName,
+		"sample":       sample,
+	})
+}
+
+// ExportRequestGuardPeerEvidence GET /api/internal/request_guard/evidence/export
+// 内部对等批量导出接口（HMAC-SHA256 鉴权，仅返回本机样本，绝不二次转发）。
+func ExportRequestGuardPeerEvidence(c *gin.Context) {
+	opts := parseEvidenceExportOptions(c, false)
+	items, err := service.ListLocalRequestGuardEvidence(c.Request.Context(), opts.StartTime, opts.EndTime, opts.Reasons, opts.Limit)
+	if err != nil {
+		common.ApiError(c, err)
+		return
+	}
+	common.ApiSuccess(c, gin.H{
+		"start_time":   opts.StartTime,
+		"end_time":     opts.EndTime,
+		"current_node": common.NodeName,
+		"total":        len(items),
+		"items":        items,
 	})
 }
 
@@ -608,6 +720,7 @@ func cloneRequestGuardConfig(cfg operation_setting.RequestGuardConfig) operation
 	cfg.SecondStageFailClosedGroups = append([]string(nil), cfg.SecondStageFailClosedGroups...)
 	cfg.SecondStageFailClosedTokenIDs = append([]int(nil), cfg.SecondStageFailClosedTokenIDs...)
 	cfg.SecondStageFailClosedUserIDs = append([]int(nil), cfg.SecondStageFailClosedUserIDs...)
+	cfg.SecondStageEvidencePeerNodes = append([]operation_setting.RequestGuardEvidencePeerNode(nil), cfg.SecondStageEvidencePeerNodes...)
 	cfg.SecondStageCustomRules = append([]operation_setting.RequestGuardJevCustomRule(nil), cfg.SecondStageCustomRules...)
 	return cfg
 }

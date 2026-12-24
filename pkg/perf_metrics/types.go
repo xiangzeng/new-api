@@ -56,8 +56,15 @@ type ModelSummary struct {
 	RequestCount       int64     `json:"-"`
 }
 
+type OverallSummary struct {
+	AvgLatencyMs int64   `json:"avg_latency_ms"`
+	SuccessRate  float64 `json:"success_rate"`
+	AvgTps       float64 `json:"avg_tps"`
+}
+
 type SummaryAllResult struct {
-	Models []ModelSummary `json:"models"`
+	Overall *OverallSummary `json:"overall,omitempty"`
+	Models  []ModelSummary  `json:"models"`
 }
 
 type bucketKey struct {

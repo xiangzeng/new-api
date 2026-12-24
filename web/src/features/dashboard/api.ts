@@ -230,6 +230,38 @@ export async function getRequestGuardEventEvidence(requestId: string) {
   return res.data
 }
 
+export async function exportRequestGuardEvidence(params: {
+  range: string
+  reason?: string
+  include_peers?: boolean
+  limit?: number
+}) {
+  const res = await api.get<Blob>('/api/request_guard/evidence/export', {
+    params: {
+      range: params.range,
+      reason: params.reason || undefined,
+      include_peers: params.include_peers ?? true,
+      limit: params.limit ?? 500,
+      format: 'jsonl',
+    },
+    responseType: 'blob',
+  })
+  const disposition = String(res.headers['content-disposition'] ?? '')
+  const match = disposition.match(/filename="?([^"]+)"?/)
+  const filename = match?.[1] || `request-guard-evidence-${Date.now()}.jsonl`
+  const warnings = String(res.headers['x-evidence-export-warnings'] ?? '').trim()
+  const totalHeader = Number.parseInt(
+    String(res.headers['x-evidence-export-total'] ?? ''),
+    10
+  )
+  return {
+    blob: res.data,
+    filename,
+    warnings,
+    total: Number.isFinite(totalHeader) ? totalHeader : undefined,
+  }
+}
+
 export async function testRequestGuardJev(body?: {
   provider_id?: string
   jev_api_key?: string

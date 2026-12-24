@@ -172,21 +172,28 @@ func QuerySummaryAll(hours int, groups []string) (SummaryAllResult, error) {
 	})
 
 	models := make([]ModelSummary, 0, len(totals))
+	grand := counters{}
 	for name, total := range totals {
 		if total.requestCount == 0 {
 			continue
 		}
+		grand.requestCount += total.requestCount
+		grand.successCount += total.successCount
+		grand.totalLatencyMs += total.totalLatencyMs
+		grand.outputTokens += total.outputTokens
+		grand.generationMs += total.generationMs
+
 		avgLatency := total.totalLatencyMs / total.requestCount
-		successRate := float64(total.successCount) / float64(total.requestCount) * 100
-		avgTps := 0.0
+		successRateVal := float64(total.successCount) / float64(total.requestCount) * 100
+		avgTpsVal := 0.0
 		if total.generationMs > 0 {
-			avgTps = float64(total.outputTokens) / (float64(total.generationMs) / 1000.0)
+			avgTpsVal = float64(total.outputTokens) / (float64(total.generationMs) / 1000.0)
 		}
 		models = append(models, ModelSummary{
 			ModelName:          name,
 			AvgLatencyMs:       avgLatency,
-			SuccessRate:        math.Round(successRate*100) / 100,
-			AvgTps:             math.Round(avgTps*100) / 100,
+			SuccessRate:        math.Round(successRateVal*100) / 100,
+			AvgTps:             math.Round(avgTpsVal*100) / 100,
 			RecentSuccessRates: recentSuccessRates(modelBuckets[name], 3),
 			RequestCount:       total.requestCount,
 		})
@@ -195,7 +202,19 @@ func QuerySummaryAll(hours int, groups []string) (SummaryAllResult, error) {
 		return models[i].RequestCount > models[j].RequestCount
 	})
 
-	return SummaryAllResult{Models: models}, nil
+	var overall *OverallSummary
+	if grand.requestCount > 0 {
+		overall = &OverallSummary{
+			AvgLatencyMs: grand.totalLatencyMs / grand.requestCount,
+			SuccessRate:  math.Round(successRate(grand)*100) / 100,
+			AvgTps:       math.Round(avgTps(grand)*100) / 100,
+		}
+	}
+
+	return SummaryAllResult{
+		Overall: overall,
+		Models:  models,
+	}, nil
 }
 
 func mergeModelTotals(totals map[string]counters, modelName string, value counters) {

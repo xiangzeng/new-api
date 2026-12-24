@@ -142,6 +142,9 @@ func main() {
 	// 请求风控事件明细清理任务（保留 30 天，仅主节点执行）
 	model.StartRequestGuardEventCleanupTask()
 
+	// 本地短期取证归档清理任务（各节点各自清理超期 JSONL 文件，不受 IsMasterNode 限制）
+	service.StartRequestGuardEvidenceCleanupTask()
+
 	// 级联熔断渠道探活恢复循环（总开关关闭时空转，不产生任何上游请求）
 	go controller.StartCascadeHealthProbeLoop()
 

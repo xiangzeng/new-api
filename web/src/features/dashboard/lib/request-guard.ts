@@ -178,6 +178,7 @@ export const REQUEST_GUARD_DECISION_OPTIONS: {
   { value: 'rate_limited', labelKey: 'Rate limited' },
   { value: 'gray_tagged', labelKey: 'Gray tagged' },
   { value: 'shadow_flag', labelKey: 'AI High-Risk (Unblocked)' },
+  { value: 'risk_level_block', labelKey: 'Jev risk_level=block' },
   { value: 'second_stage_block', labelKey: 'Jev blocked' },
   { value: 'empty_502', labelKey: 'Empty 502 protection' },
 ]

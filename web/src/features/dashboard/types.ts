@@ -482,7 +482,7 @@ export type RequestGuardPolicyAction =
   | 'gray_block'
   | 'block'
 
-export type RequestGuardTimeRange = '1h' | '6h' | '24h' | '7d' | '30d'
+export type RequestGuardTimeRange = '1h' | '6h' | '24h' | '3d' | '7d' | '30d'
 
 export type RequestGuardDimensionKey =
   | 'jailbreak_bypass'
@@ -498,20 +498,38 @@ export interface RequestGuardJevCustomRule {
   enabled: boolean
 }
 
+export interface RequestGuardEvidencePeerNode {
+  node_prefix: string
+  base_url: string
+}
+
 export interface RequestGuardEvidenceSample {
   request_id: string
+  content_hash?: string
+  content_hash_prefix?: string
   system_excerpt?: string
   user_excerpt?: string
   captured_at: number
+  first_seen_at?: number
+  last_seen_at?: number
   expires_at: number
+  hit_count?: number
   node_name?: string
+  nodes?: string[]
   decision?: string
+  capture_reason?: string
+  capture_reasons?: string[]
+  model?: string
+  redacted?: boolean
 }
 
 export interface RequestGuardEventEvidenceData {
   available: boolean
   sampling_enabled: boolean
   current_node: string
+  resolved_node?: string
+  from_peer?: boolean
+  peer_error?: string
   sample?: RequestGuardEvidenceSample | null
 }
 
@@ -597,6 +615,8 @@ export interface RequestGuardConfig {
   second_stage_fail_closed_user_ids: number[]
   second_stage_evidence_sampling_enabled?: boolean
   second_stage_evidence_ttl_seconds?: number
+  second_stage_evidence_max_bytes?: number
+  second_stage_evidence_peer_nodes?: RequestGuardEvidencePeerNode[]
   second_stage_custom_rules?: RequestGuardJevCustomRule[]
 }
 
@@ -767,6 +787,7 @@ export type RequestGuardDecisionFilter =
   | 'rate_limited'
   | 'gray_tagged'
   | 'shadow_flag'
+  | 'risk_level_block'
   | 'second_stage_block'
   | 'empty_502'
 

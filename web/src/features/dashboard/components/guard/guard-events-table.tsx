@@ -28,6 +28,8 @@ import {
   ChevronDown,
   ChevronLeft,
   ChevronRight,
+  Copy,
+  Download,
   Eye,
   MoreHorizontal,
   ShieldCheck,
@@ -61,6 +63,7 @@ import {
 } from '@/components/ui/sheet'
 import { Skeleton } from '@/components/ui/skeleton'
 import {
+  exportRequestGuardEvidence,
   getRequestGuardEventEvidence,
   getRequestGuardEvents,
   quickActionRequestGuard,
@@ -104,6 +107,8 @@ const QUICK_DECISION_TABS: {
   labelKey: string
 }[] = [
   { value: 'flagged', labelKey: 'Focus (Blocked / AI High-Risk)' },
+  { value: 'risk_level_block', labelKey: 'Jev risk_level=block' },
+  { value: 'empty_502', labelKey: 'Empty 502 protection' },
   { value: 'blocked', labelKey: 'Blocked Only' },
   { value: '', labelKey: 'All Suspicious Records' },
 ]
@@ -214,6 +219,7 @@ export function GuardEventsTable({
   const [page, setPage] = useState(1)
   const [selectedEvent, setSelectedEvent] =
     useState<RequestGuardEventItem | null>(null)
+  const [exporting, setExporting] = useState(false)
 
   const deferredUser = useDeferredValue(userInput.trim())
   const deferredToken = useDeferredValue(tokenIdInput.trim())
@@ -256,7 +262,7 @@ export function GuardEventsTable({
     queryKey: [...REQUEST_GUARD_QUERY_KEY, 'evidence', selectedRequestId],
     queryFn: () => getRequestGuardEventEvidence(selectedRequestId),
     select: (res) => (res.success ? res.data : undefined),
-    enabled: Boolean(canEdit && selectedRequestId),
+    enabled: Boolean(selectedRequestId),
     staleTime: 30_000,
   })
 
@@ -314,26 +320,77 @@ export function GuardEventsTable({
       selectedEvent.node_name !== currentNode
   )
 
+  const handleExportEvidence = async () => {
+    if (exporting) return
+    setExporting(true)
+    try {
+      const { blob, filename, warnings, total } =
+        await exportRequestGuardEvidence({
+          range,
+          include_peers: true,
+          limit: 500,
+        })
+      const url = URL.createObjectURL(blob)
+      const anchor = document.createElement('a')
+      anchor.href = url
+      anchor.download = filename
+      document.body.appendChild(anchor)
+      anchor.click()
+      anchor.remove()
+      URL.revokeObjectURL(url)
+      if (warnings) {
+        toast.warning(
+          t('Exported {{count}} samples with warnings: {{warnings}}', {
+            count: total ?? 0,
+            warnings,
+          })
+        )
+      } else {
+        toast.success(
+          t('Exported {{count}} deduplicated review samples (JSONL)', {
+            count: total ?? 0,
+          })
+        )
+      }
+    } catch {
+      toast.error(t('Failed to export review samples'))
+    } finally {
+      setExporting(false)
+    }
+  }
+
   let decisionModeLabel = t('All suspicious')
   if (decision === 'flagged') {
     decisionModeLabel = t('Default: Focus view')
   } else if (decision === 'blocked') {
     decisionModeLabel = t('Blocked only')
+  } else if (decision === 'risk_level_block') {
+    decisionModeLabel = t('Jev risk_level=block')
+  } else if (decision === 'empty_502') {
+    decisionModeLabel = t('Empty 502 protection')
   }
 
-  let evidenceBadgeLabel = t('Root only')
-  if (canEdit) {
-    evidenceBadgeLabel = samplingEnabled
-      ? t('Root only · auto-expires')
-      : t('Sampling disabled')
-  }
+  const evidenceBadgeLabel = samplingEnabled
+    ? t('Admins visible · auto-expires')
+    : t('Sampling disabled')
 
   let evidenceEmptyMessage = t(
     'Short-term sampling is off by default. To check for false alarms, enable it temporarily under "Rules, Upstream Keys & AI Knowledge".'
   )
-  if (evidenceNodeMismatch && selectedEvent) {
+  if (evidenceQuery.data?.peer_error) {
     evidenceEmptyMessage = t(
-      'This request was handled by node "{{node}}". Samples are stored in that node’s local Redis — please check from that node’s admin console.',
+      'Peer node lookup failed ({{error}}). Sample may still exist on "{{node}}".',
+      {
+        error: evidenceQuery.data.peer_error,
+        node:
+          evidenceQuery.data.resolved_node ||
+          selectedEvent?.node_name ||
+          'peer',
+      }
+    )
+  } else if (evidenceNodeMismatch && selectedEvent) {
+    evidenceEmptyMessage = t(
+      'This request was handled by node "{{node}}". No sample returned — configure Peer Nodes ("hk" / "us") under "Rules, Upstream Keys & AI Knowledge" to fetch samples across nodes.',
       { node: selectedEvent.node_name }
     )
   } else if (samplingEnabled) {
@@ -358,9 +415,24 @@ export function GuardEventsTable({
               {total}
             </Badge>
           </div>
-          <Badge variant='outline' className='text-[11px]'>
-            {decisionModeLabel}
-          </Badge>
+          <div className='flex flex-wrap items-center gap-2'>
+            <Button
+              type='button'
+              size='sm'
+              variant='outline'
+              className='h-7 gap-1.5 text-xs'
+              disabled={exporting}
+              onClick={() => void handleExportEvidence()}
+            >
+              <Download className='size-3.5' />
+              {exporting
+                ? t('Exporting...')
+                : t('Export Review Samples (JSONL)')}
+            </Button>
+            <Badge variant='outline' className='text-[11px]'>
+              {decisionModeLabel}
+            </Badge>
+          </div>
         </div>
 
         {/* Purpose hint for non-technical admins */}
@@ -820,48 +892,130 @@ export function GuardEventsTable({
                   </div>
                 </div>
 
-                {/* Short-term evidence sample (Root only, local Redis TTL) */}
+                {/* Short-term evidence sample (All admins visible, Redis + daily archive TTL) */}
                 <div className='space-y-2 rounded-md border p-3'>
                   <div className='flex flex-wrap items-center justify-between gap-2'>
                     <span className='font-semibold'>
                       {t('Short-Term Sample Excerpt')}
                     </span>
-                    <Badge variant='outline' className='text-[10px]'>
-                      {evidenceBadgeLabel}
-                    </Badge>
+                    <div className='flex items-center gap-1.5'>
+                      {evidenceQuery.data?.available &&
+                        evidenceQuery.data.sample && (
+                          <Button
+                            type='button'
+                            size='sm'
+                            variant='ghost'
+                            className='h-6 gap-1 px-2 text-[11px]'
+                            onClick={() => {
+                              const sample = evidenceQuery.data?.sample
+                              if (!sample) return
+                              const text = [
+                                sample.system_excerpt
+                                  ? `System:\n${sample.system_excerpt}`
+                                  : '',
+                                sample.user_excerpt
+                                  ? `User:\n${sample.user_excerpt}`
+                                  : '',
+                              ]
+                                .filter(Boolean)
+                                .join('\n\n')
+                              void navigator.clipboard
+                                ?.writeText(text)
+                                .then(() => toast.success(t('Copied excerpt')))
+                            }}
+                          >
+                            <Copy className='size-3' />
+                            {t('Copy')}
+                          </Button>
+                        )}
+                      <Badge variant='outline' className='text-[10px]'>
+                        {evidenceBadgeLabel}
+                      </Badge>
+                    </div>
                   </div>
 
-                  {!canEdit && (
-                    <p className='text-muted-foreground'>
-                      {t(
-                        'Request excerpts are not visible to regular admins. Ask a root admin to inspect if needed.'
-                      )}
-                    </p>
-                  )}
-
-                  {canEdit && evidenceQuery.isLoading && (
+                  {evidenceQuery.isLoading && (
                     <Skeleton className='h-20 w-full' />
                   )}
 
-                  {canEdit &&
-                    !evidenceQuery.isLoading &&
+                  {!evidenceQuery.isLoading &&
                     evidenceQuery.data?.available &&
                     evidenceQuery.data.sample && (
                       <div className='space-y-2'>
-                        <pre className='bg-muted/40 max-h-60 overflow-auto rounded border border-dashed p-2.5 font-mono text-[11px] whitespace-pre-wrap break-words'>
-                          {[
-                            evidenceQuery.data.sample.system_excerpt
-                              ? `System:\n${evidenceQuery.data.sample.system_excerpt}`
-                              : '',
-                            evidenceQuery.data.sample.user_excerpt
-                              ? `User:\n${evidenceQuery.data.sample.user_excerpt}`
-                              : '',
-                          ]
-                            .filter(Boolean)
-                            .join('\n\n')}
-                        </pre>
+                        <div className='flex flex-wrap items-center gap-1.5 text-[11px]'>
+                          {evidenceQuery.data.from_peer && (
+                            <Badge variant='secondary' className='text-[10px]'>
+                              {t('Fetched from peer: {{node}}', {
+                                node:
+                                  evidenceQuery.data.resolved_node ||
+                                  evidenceQuery.data.sample.node_name ||
+                                  'peer',
+                              })}
+                            </Badge>
+                          )}
+                          {(evidenceQuery.data.sample.hit_count ?? 1) > 1 && (
+                            <Badge variant='outline' className='text-[10px]'>
+                              {t('Deduplicated hits: {{count}}', {
+                                count: evidenceQuery.data.sample.hit_count,
+                              })}
+                            </Badge>
+                          )}
+                          {evidenceQuery.data.sample.redacted && (
+                            <Badge variant='outline' className='text-[10px]'>
+                              {t('Redacted')}
+                            </Badge>
+                          )}
+                          {(
+                            evidenceQuery.data.sample.capture_reasons ??
+                            (evidenceQuery.data.sample.capture_reason
+                              ? [evidenceQuery.data.sample.capture_reason]
+                              : [])
+                          ).map((reason) => (
+                            <Badge
+                              key={reason}
+                              variant='outline'
+                              className='font-mono text-[10px]'
+                            >
+                              {reason}
+                            </Badge>
+                          ))}
+                        </div>
+                        {evidenceQuery.data.sample.system_excerpt && (
+                          <div className='space-y-1'>
+                            <div className='text-muted-foreground flex items-center justify-between text-[11px]'>
+                              <span className='font-medium'>System</span>
+                              <span className='tabular-nums'>
+                                {t('{{count}} chars', {
+                                  count:
+                                    evidenceQuery.data.sample.system_excerpt
+                                      .length,
+                                })}
+                              </span>
+                            </div>
+                            <pre className='bg-muted/40 max-h-48 overflow-auto rounded border border-dashed p-2.5 font-mono text-[11px] whitespace-pre-wrap break-words'>
+                              {evidenceQuery.data.sample.system_excerpt}
+                            </pre>
+                          </div>
+                        )}
+                        {evidenceQuery.data.sample.user_excerpt && (
+                          <div className='space-y-1'>
+                            <div className='text-muted-foreground flex items-center justify-between text-[11px]'>
+                              <span className='font-medium'>User</span>
+                              <span className='tabular-nums'>
+                                {t('{{count}} chars', {
+                                  count:
+                                    evidenceQuery.data.sample.user_excerpt
+                                      .length,
+                                })}
+                              </span>
+                            </div>
+                            <pre className='bg-muted/40 max-h-72 overflow-auto rounded border border-dashed p-2.5 font-mono text-[11px] whitespace-pre-wrap break-words'>
+                              {evidenceQuery.data.sample.user_excerpt}
+                            </pre>
+                          </div>
+                        )}
                         <div className='text-muted-foreground text-[11px]'>
-                          {t('Auto-deletes at {{time}} (local Redis only)', {
+                          {t('Auto-deletes at {{time}} (Redis + local archive)', {
                             time: formatTimestampToDate(
                               evidenceQuery.data.sample.expires_at
                             ),
@@ -870,8 +1024,7 @@ export function GuardEventsTable({
                       </div>
                     )}
 
-                  {canEdit &&
-                    !evidenceQuery.isLoading &&
+                  {!evidenceQuery.isLoading &&
                     !evidenceQuery.data?.available && (
                       <p className='text-muted-foreground leading-relaxed'>
                         {evidenceEmptyMessage}

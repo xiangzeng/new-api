@@ -52,10 +52,17 @@ export type PerfModelSummary = {
   request_count?: number
 }
 
+export type PerfOverallSummary = {
+  avg_latency_ms: number
+  success_rate: number
+  avg_tps: number
+}
+
 export type PerfSummaryAllData = {
   success: boolean
   message?: string
   data: {
+    overall?: PerfOverallSummary
     models: PerfModelSummary[]
   }
 }

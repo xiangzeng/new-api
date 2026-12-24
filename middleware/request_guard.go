@@ -2,6 +2,8 @@ package middleware
 
 import (
 	"io"
+	"net/http"
+	"time"
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/relaykit/types"
@@ -63,5 +65,19 @@ func RequestGuard() gin.HandlerFunc {
 		} else {
 			c.AbortWithStatusJSON(rejection.StatusCode, gin.H{"error": rejection.ToOpenAIError()})
 		}
+	}
+}
+
+// RequestGuardPeerAuth 校验内部跨节点取证同步请求的 HMAC-SHA256 签名与单跳防环头。
+func RequestGuardPeerAuth() gin.HandlerFunc {
+	return func(c *gin.Context) {
+		if err := service.VerifyRequestGuardPeerSignature(c.Request, time.Now()); err != nil {
+			c.AbortWithStatusJSON(http.StatusUnauthorized, gin.H{
+				"success": false,
+				"message": "unauthorized peer request: " + err.Error(),
+			})
+			return
+		}
+		c.Next()
 	}
 }

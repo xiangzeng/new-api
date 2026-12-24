@@ -271,15 +271,20 @@ func writeNormalizedSpaces(w interface{ Write([]byte) (int, error) }, s string) 
 	}
 }
 
-// buildHeadTailSlice 超过 maxBytes 时保留首尾各半（UTF-8 安全截断），兼顾覆盖率与 ReDoS 防护。
+// buildHeadTailSlice 超过 maxBytes 时保留首尾各半（UTF-8 安全截断），且将分隔符计入预算保证 len <= maxBytes 与幂等性。
 func buildHeadTailSlice(text string, maxBytes int) string {
 	if maxBytes <= 0 || len(text) <= maxBytes {
 		return text
 	}
-	half := maxBytes / 2
+	const sep = "\n...\n"
+	budget := maxBytes - len(sep)
+	if budget <= 2 {
+		return trimUTF8Prefix(text, maxBytes)
+	}
+	half := budget / 2
 	head := trimUTF8Prefix(text, half)
-	tail := trimUTF8Suffix(text, maxBytes-len(head))
-	return head + "\n...\n" + tail
+	tail := trimUTF8Suffix(text, budget-len(head))
+	return head + sep + tail
 }
 
 func buildReviewExcerpts(sysText, userText string, maxTotalBytes int) (string, string) {

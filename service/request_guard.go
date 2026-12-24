@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"hash/fnv"
+	"io"
 	"net/http"
 	"strconv"
 	"strings"
@@ -114,8 +115,16 @@ type RequestGuardResult struct {
 	SecondStage         *RequestGuardReviewVerdict `json:"second_stage,omitempty"`
 
 	// 内部字段：不序列化进 admin_info
-	fullContentHash string
-	mu              sync.Mutex
+	fullContentHash   string
+	cachedSysExcerpt  string
+	cachedUserExcerpt string
+	cachedFormat      types.RelayFormat
+	cachedGroup       string
+	cachedUsername    string
+	cachedTokenName   string
+	cachedUserID      int
+	cachedTokenID     int
+	mu                sync.Mutex
 }
 
 func (r *RequestGuardResult) IsRisky() bool {
@@ -335,8 +344,14 @@ func checkRequestGuardWithConfig(
 	betaLower := strings.ToLower(betaHeader)
 
 	result := &RequestGuardResult{
-		Decision: RequestGuardDecisionAllowClean,
-		Mode:     compiled.Config.Mode,
+		Decision:        RequestGuardDecisionAllowClean,
+		Mode:            compiled.Config.Mode,
+		cachedFormat:    format,
+		cachedGroup:     group,
+		cachedUsername:  common.GetContextKeyString(c, constant.ContextKeyUserName),
+		cachedTokenName: c.GetString("token_name"),
+		cachedUserID:    userID,
+		cachedTokenID:   tokenID,
 	}
 	defer func() {
 		common.SetContextKey(c, constant.ContextKeyRequestGuardResult, result)
@@ -360,6 +375,12 @@ func checkRequestGuardWithConfig(
 	if len(parsed.ContentHash) >= 16 {
 		result.ContentHashPrefix = parsed.ContentHash[:16]
 	}
+	// 仅在开启取证开关时于请求上下文暂存裁剪片段（不序列化进 admin_info，请求结束即释放），
+	// 供放行后触发上游空完成 502 时补存原文。
+	if compiled.Config.SecondStageEvidenceSamplingEnabled && parsed.Shape.Parsed {
+		evMaxBytes := operation_setting.ResolveRequestGuardEvidenceMaxBytes(compiled.Config)
+		result.cachedSysExcerpt, result.cachedUserExcerpt = buildReviewExcerpts(parsed.SystemText, parsed.UserText, evMaxBytes)
+	}
 
 	enforce := compiled.Config.Mode == operation_setting.RequestGuardModeEnforce
 	combinedText := ""
@@ -380,7 +401,18 @@ func checkRequestGuardWithConfig(
 		result.addMatchedRule(hitRule)
 		if enforce {
 			result.Decision = RequestGuardDecisionBlocked
-			SaveRequestGuardEvidenceSample(c.GetString(common.RequestIdKey), parsed.SystemText, parsed.UserText, result.Decision, compiled.Config)
+			SaveRequestGuardEvidence(RequestGuardEvidenceCaptureInput{
+				RequestID:     c.GetString(common.RequestIdKey),
+				ContentHash:   parsed.ContentHash,
+				SystemText:    parsed.SystemText,
+				UserText:      parsed.UserText,
+				Decision:      result.Decision,
+				CaptureReason: EvidenceReasonBlacklistBlocked,
+				Model:         parsed.Shape.Model,
+				UserID:        userID,
+				TokenID:       tokenID,
+				Group:         group,
+			}, compiled.Config)
 			emitRequestGuardAlert(c, userID, tokenID, parsed.Shape.Model, format, hitRule, "block", recordFinding)
 			return result, buildRequestGuardError(c, format, http.StatusForbidden, "request_guard_blocked",
 				"请求命中安全风控规则已拦截，本次请求不计费",
@@ -388,6 +420,18 @@ func checkRequestGuardWithConfig(
 		}
 		result.Decision = RequestGuardDecisionGrayTagged
 		result.addRiskTag("blocked_shadow")
+		SaveRequestGuardEvidence(RequestGuardEvidenceCaptureInput{
+			RequestID:     c.GetString(common.RequestIdKey),
+			ContentHash:   parsed.ContentHash,
+			SystemText:    parsed.SystemText,
+			UserText:      parsed.UserText,
+			Decision:      result.Decision,
+			CaptureReason: EvidenceReasonBlacklistShadow,
+			Model:         parsed.Shape.Model,
+			UserID:        userID,
+			TokenID:       tokenID,
+			Group:         group,
+		}, compiled.Config)
 		emitRequestGuardAlert(c, userID, tokenID, parsed.Shape.Model, format, hitRule, "observe", recordFinding)
 	}
 
@@ -401,7 +445,18 @@ func checkRequestGuardWithConfig(
 				result.addMatchedRule("empty_502_fingerprint")
 				if enforce {
 					result.Decision = RequestGuardDecisionRateLimited
-					SaveRequestGuardEvidenceSample(c.GetString(common.RequestIdKey), parsed.SystemText, parsed.UserText, result.Decision, compiled.Config)
+					SaveRequestGuardEvidence(RequestGuardEvidenceCaptureInput{
+						RequestID:     c.GetString(common.RequestIdKey),
+						ContentHash:   parsed.ContentHash,
+						SystemText:    parsed.SystemText,
+						UserText:      parsed.UserText,
+						Decision:      result.Decision,
+						CaptureReason: EvidenceReasonEmpty502Fingerprint,
+						Model:         parsed.Shape.Model,
+						UserID:        userID,
+						TokenID:       tokenID,
+						Group:         group,
+					}, compiled.Config)
 					emitRequestGuardAlert(c, userID, tokenID, parsed.Shape.Model, format, "empty_502_fingerprint_repeat", "rate_limit", recordFinding)
 					return result, buildRequestGuardError(c, format, http.StatusTooManyRequests, "empty_completion_retry_blocked",
 						"同一请求近期已触发上游空响应，已限制重复重试，请调整请求内容后重试（本次不计费）",
@@ -409,6 +464,18 @@ func checkRequestGuardWithConfig(
 				}
 				result.Decision = RequestGuardDecisionGrayTagged
 				result.addRiskTag("empty_502_repeat_shadow")
+				SaveRequestGuardEvidence(RequestGuardEvidenceCaptureInput{
+					RequestID:     c.GetString(common.RequestIdKey),
+					ContentHash:   parsed.ContentHash,
+					SystemText:    parsed.SystemText,
+					UserText:      parsed.UserText,
+					Decision:      result.Decision,
+					CaptureReason: EvidenceReasonEmpty502FingerprintShadow,
+					Model:         parsed.Shape.Model,
+					UserID:        userID,
+					TokenID:       tokenID,
+					Group:         group,
+				}, compiled.Config)
 			}
 		}
 
@@ -473,7 +540,18 @@ func checkRequestGuardWithConfig(
 				if enforce {
 					refreshEmpty502CooldownLock(c, compiled.Config.Empty502CooldownPerToken, userID, tokenID, compiled.Config.Empty502CooldownHoldSeconds)
 					result.Decision = RequestGuardDecisionRateLimited
-					SaveRequestGuardEvidenceSample(c.GetString(common.RequestIdKey), parsed.SystemText, parsed.UserText, result.Decision, compiled.Config)
+					SaveRequestGuardEvidence(RequestGuardEvidenceCaptureInput{
+						RequestID:     c.GetString(common.RequestIdKey),
+						ContentHash:   parsed.ContentHash,
+						SystemText:    parsed.SystemText,
+						UserText:      parsed.UserText,
+						Decision:      result.Decision,
+						CaptureReason: EvidenceReasonEmpty502Cooldown,
+						Model:         parsed.Shape.Model,
+						UserID:        userID,
+						TokenID:       tokenID,
+						Group:         group,
+					}, compiled.Config)
 					emitRequestGuardAlert(c, userID, tokenID, parsed.Shape.Model, format, "empty_502_cooldown", "cooldown", recordFinding)
 					return result, buildRequestGuardError(c, format, http.StatusTooManyRequests, "empty_completion_cooldown",
 						"当前令牌近期频繁触发上游空响应，高危形态请求已临时限流保护，请稍后重试（本次不计费）",
@@ -481,6 +559,18 @@ func checkRequestGuardWithConfig(
 				}
 				result.Decision = RequestGuardDecisionGrayTagged
 				result.addRiskTag("empty_502_cooldown_shadow")
+				SaveRequestGuardEvidence(RequestGuardEvidenceCaptureInput{
+					RequestID:     c.GetString(common.RequestIdKey),
+					ContentHash:   parsed.ContentHash,
+					SystemText:    parsed.SystemText,
+					UserText:      parsed.UserText,
+					Decision:      result.Decision,
+					CaptureReason: EvidenceReasonEmpty502CooldownShadow,
+					Model:         parsed.Shape.Model,
+					UserID:        userID,
+					TokenID:       tokenID,
+					Group:         group,
+				}, compiled.Config)
 			}
 		}
 	}
@@ -494,8 +584,36 @@ func checkRequestGuardWithConfig(
 		result.PolicyName = policy.Raw.Name
 		result.addMatchedRule("policy:" + policy.Raw.Name)
 		if rej := applySourcePolicy(c, format, compiled, policy, userID, tokenID, parsed.Shape.Model, enforce, result, recordFinding); rej != nil {
-			SaveRequestGuardEvidenceSample(c.GetString(common.RequestIdKey), parsed.SystemText, parsed.UserText, result.Decision, compiled.Config)
+			SaveRequestGuardEvidence(RequestGuardEvidenceCaptureInput{
+				RequestID:     c.GetString(common.RequestIdKey),
+				ContentHash:   parsed.ContentHash,
+				SystemText:    parsed.SystemText,
+				UserText:      parsed.UserText,
+				Decision:      result.Decision,
+				CaptureReason: EvidenceReasonSourcePolicyReject,
+				Model:         parsed.Shape.Model,
+				UserID:        userID,
+				TokenID:       tokenID,
+				Group:         group,
+			}, compiled.Config)
 			return result, rej
+		}
+		if hasTag(result.RiskTags, "policy_observe") ||
+			hasTag(result.RiskTags, "policy_rate_limit_shadow") ||
+			hasTag(result.RiskTags, "policy_gray_block_shadow") ||
+			hasTag(result.RiskTags, "policy_block_shadow") {
+			SaveRequestGuardEvidence(RequestGuardEvidenceCaptureInput{
+				RequestID:     c.GetString(common.RequestIdKey),
+				ContentHash:   parsed.ContentHash,
+				SystemText:    parsed.SystemText,
+				UserText:      parsed.UserText,
+				Decision:      result.Decision,
+				CaptureReason: EvidenceReasonSourcePolicyShadow,
+				Model:         parsed.Shape.Model,
+				UserID:        userID,
+				TokenID:       tokenID,
+				Group:         group,
+			}, compiled.Config)
 		}
 	}
 
@@ -545,7 +663,21 @@ func checkRequestGuardWithConfig(
 						verdict.Decision = "shadow_flag"
 						result.addMatchedRule("second_stage:" + verdict.Reviewer)
 						result.addRiskTag("second_stage_block_shadow")
-						SaveRequestGuardEvidenceSample(c.GetString(common.RequestIdKey), sysExcerpt, userExcerpt, "shadow_flag", compiled.Config)
+					}
+					if capture, reason := shouldCaptureSecondStageEvidence(verdict, false); capture {
+						SaveRequestGuardEvidence(RequestGuardEvidenceCaptureInput{
+							RequestID:     c.GetString(common.RequestIdKey),
+							ContentHash:   parsed.ContentHash,
+							SystemText:    sysExcerpt,
+							UserText:      userExcerpt,
+							PreClipped:    true,
+							Decision:      verdict.Decision,
+							CaptureReason: reason,
+							Model:         parsed.Shape.Model,
+							UserID:        userID,
+							TokenID:       tokenID,
+							Group:         group,
+						}, compiled.Config)
 					}
 					result.SetSecondStage(verdict)
 				}
@@ -558,7 +690,19 @@ func checkRequestGuardWithConfig(
 						result.addRiskTag("second_stage_fail_closed")
 						result.addMatchedRule("second_stage_fail_closed:" + reviewer.Name())
 						result.Decision = RequestGuardDecisionBlocked
-						SaveRequestGuardEvidenceSample(c.GetString(common.RequestIdKey), sysExcerpt, userExcerpt, result.Decision, compiled.Config)
+						SaveRequestGuardEvidence(RequestGuardEvidenceCaptureInput{
+							RequestID:     c.GetString(common.RequestIdKey),
+							ContentHash:   parsed.ContentHash,
+							SystemText:    sysExcerpt,
+							UserText:      userExcerpt,
+							PreClipped:    true,
+							Decision:      result.Decision,
+							CaptureReason: EvidenceReasonSecondStageFailClos,
+							Model:         parsed.Shape.Model,
+							UserID:        userID,
+							TokenID:       tokenID,
+							Group:         group,
+						}, compiled.Config)
 						emitRequestGuardAlert(c, userID, tokenID, parsed.Shape.Model, format, "second_stage_fail_closed:"+reviewer.Name(), "fail_closed", recordFinding)
 						return result, buildRequestGuardError(c, format, http.StatusServiceUnavailable, "request_guard_review_unavailable",
 							"内容安全审核服务暂不可用，高危观察通道已暂停放行，请稍后重试（本次不计费）",
@@ -573,7 +717,19 @@ func checkRequestGuardWithConfig(
 						result.addMatchedRule("second_stage:" + verdict.Reviewer)
 						if enforce {
 							result.Decision = RequestGuardDecisionBlocked
-							SaveRequestGuardEvidenceSample(c.GetString(common.RequestIdKey), sysExcerpt, userExcerpt, result.Decision, compiled.Config)
+							SaveRequestGuardEvidence(RequestGuardEvidenceCaptureInput{
+								RequestID:     c.GetString(common.RequestIdKey),
+								ContentHash:   parsed.ContentHash,
+								SystemText:    sysExcerpt,
+								UserText:      userExcerpt,
+								PreClipped:    true,
+								Decision:      result.Decision,
+								CaptureReason: EvidenceReasonSecondStageBlock,
+								Model:         parsed.Shape.Model,
+								UserID:        userID,
+								TokenID:       tokenID,
+								Group:         group,
+							}, compiled.Config)
 							alertReason := "second_stage:" + verdict.Reviewer
 							if verdict.Reason != "" {
 								alertReason = "second_stage:" + truncateRunes(verdict.Reason, 48)
@@ -586,7 +742,21 @@ func checkRequestGuardWithConfig(
 						verdict.Decision = "shadow_flag"
 						result.SetSecondStage(verdict)
 						result.addRiskTag("second_stage_block_shadow")
-						SaveRequestGuardEvidenceSample(c.GetString(common.RequestIdKey), sysExcerpt, userExcerpt, "shadow_flag", compiled.Config)
+					}
+					if capture, reason := shouldCaptureSecondStageEvidence(verdict, false); capture {
+						SaveRequestGuardEvidence(RequestGuardEvidenceCaptureInput{
+							RequestID:     c.GetString(common.RequestIdKey),
+							ContentHash:   parsed.ContentHash,
+							SystemText:    sysExcerpt,
+							UserText:      userExcerpt,
+							PreClipped:    true,
+							Decision:      verdict.Decision,
+							CaptureReason: reason,
+							Model:         parsed.Shape.Model,
+							UserID:        userID,
+							TokenID:       tokenID,
+							Group:         group,
+						}, compiled.Config)
 					}
 				}
 			}
@@ -945,34 +1115,202 @@ func refreshEmpty502CooldownLock(c *gin.Context, perToken bool, userID, tokenID,
 	_ = common.RDB.Set(ctx, key, "1", time.Duration(holdSeconds)*time.Second).Err()
 }
 
+func detectRelayFormatFromPath(path string) types.RelayFormat {
+	switch path {
+	case "/v1/messages":
+		return types.RelayFormatClaude
+	case "/v1/responses":
+		return types.RelayFormatOpenAIResponses
+	default:
+		return types.RelayFormatOpenAI
+	}
+}
+
+func lazyExtractEvidenceFromBodyStorage(c *gin.Context, maxInspectBytes int) (sysText, userText, contentHash string, shape RequestGuardShape, ok bool) {
+	if c == nil {
+		return "", "", "", RequestGuardShape{}, false
+	}
+	rawVal, exists := c.Get(common.KeyBodyStorage)
+	if !exists || rawVal == nil {
+		return "", "", "", RequestGuardShape{}, false
+	}
+	storage, valid := rawVal.(common.BodyStorage)
+	if !valid || storage == nil {
+		return "", "", "", RequestGuardShape{}, false
+	}
+	if maxInspectBytes > 0 && storage.Size() > int64(maxInspectBytes) {
+		return "", "", "", RequestGuardShape{}, false
+	}
+	reader, err := storage.NewReader()
+	if err != nil {
+		return "", "", "", RequestGuardShape{}, false
+	}
+	defer reader.Close()
+	body, err := io.ReadAll(reader)
+	if err != nil || len(body) == 0 {
+		return "", "", "", RequestGuardShape{}, false
+	}
+	var path string
+	if c.Request != nil && c.Request.URL != nil {
+		path = c.Request.URL.Path
+	}
+	parsed := parseRequestGuardPayload(detectRelayFormatFromPath(path), body)
+	if !parsed.Shape.Parsed {
+		return "", "", "", RequestGuardShape{}, false
+	}
+	return parsed.SystemText, parsed.UserText, parsed.ContentHash, parsed.Shape, true
+}
+
 // RecordEmptyCompletion502 记录上游空完成 502 到 Redis（同内容指纹短期计数 + 滑窗与冷却锁），
-// 并更新上下文中的 RequestGuardResult 供日志审计。
+// 更新上下文中的 RequestGuardResult 供日志审计；开启取证时补存该请求的裁剪原文片段（含豁免请求懒解析），
+// 并在事件表缺失该行（例如白名单/干净放行请求）时自动回退 Upsert 补建事件记录。
 func RecordEmptyCompletion502(c *gin.Context, channelID int, modelName string) {
 	compiled := operation_setting.GetRequestGuardConfig()
 	if compiled == nil || !compiled.Config.Enabled || compiled.Config.Mode == operation_setting.RequestGuardModeOff {
 		return
 	}
+	reqID := c.GetString(common.RequestIdKey)
 	userID := c.GetInt("id")
 	tokenID := c.GetInt("token_id")
+	group := resolveRequestGuardGroup(c)
+	username := common.GetContextKeyString(c, constant.ContextKeyUserName)
+	tokenName := c.GetString("token_name")
 	res := GetRequestGuardResult(c)
+
 	contentHash := ""
 	hasRiskShape := false
+	cachedSys := ""
+	cachedUser := ""
+	format := types.RelayFormatOpenAI
+	if c.Request != nil && c.Request.URL != nil {
+		format = detectRelayFormatFromPath(c.Request.URL.Path)
+	}
+	attempts := 1
+	retryCapped := false
+	var fallbackEvent *model.RequestGuardEvent
+
 	if res != nil {
 		hasRiskShape = res.HasIntrinsicRiskShape()
 		res.mu.Lock()
 		res.Empty502Attempts++
-		attempts := res.Empty502Attempts
-		retryCapped := res.Empty502RetryCapped
+		attempts = res.Empty502Attempts
+		retryCapped = res.Empty502RetryCapped
 		contentHash = res.fullContentHash
+		cachedSys = res.cachedSysExcerpt
+		cachedUser = res.cachedUserExcerpt
+		if res.cachedFormat != "" {
+			format = res.cachedFormat
+		}
+		if res.cachedGroup != "" {
+			group = res.cachedGroup
+		}
+		if res.cachedUsername != "" {
+			username = res.cachedUsername
+		}
+		if res.cachedTokenName != "" {
+			tokenName = res.cachedTokenName
+		}
+		if res.Shape.Model == "" && modelName != "" {
+			res.Shape.Model = modelName
+		}
 		res.mu.Unlock()
-		if model.DB != nil {
-			reqID := c.GetString(common.RequestIdKey)
-			if reqID != "" {
-				gopool.Go(func() {
-					_ = model.UpdateRequestGuardEventEmpty502(reqID, attempts, retryCapped)
-				})
+	}
+
+	// 若开启取证且上下文未暂存片段（如豁免用户/令牌或开关热启用），从 BodyStorage 独立游标懒解析一次
+	var lazySys, lazyUser string
+	var lazyPreClipped bool
+	if compiled.Config.SecondStageEvidenceSamplingEnabled {
+		if cachedSys != "" || cachedUser != "" {
+			lazySys = cachedSys
+			lazyUser = cachedUser
+			lazyPreClipped = true
+		} else if s, u, h, shape, ok := lazyExtractEvidenceFromBodyStorage(c, compiled.Config.MaxInspectBodyBytes); ok {
+			lazySys = s
+			lazyUser = u
+			if contentHash == "" {
+				contentHash = h
+				if res != nil {
+					res.mu.Lock()
+					res.fullContentHash = h
+					if len(h) >= 16 {
+						res.ContentHashPrefix = h[:16]
+					}
+					if !res.Shape.Parsed {
+						res.Shape = shape
+					}
+					res.mu.Unlock()
+				}
 			}
 		}
+		if lazySys != "" || lazyUser != "" {
+			SaveRequestGuardEvidence(RequestGuardEvidenceCaptureInput{
+				RequestID:     reqID,
+				ContentHash:   contentHash,
+				SystemText:    lazySys,
+				UserText:      lazyUser,
+				PreClipped:    lazyPreClipped,
+				Decision:      "empty_502",
+				CaptureReason: EvidenceReasonEmptyCompletion502,
+				Model:         modelName,
+				UserID:        userID,
+				TokenID:       tokenID,
+				Group:         group,
+			}, compiled.Config)
+		}
+	}
+
+	if model.DB != nil && reqID != "" {
+		if res != nil {
+			fallbackEvent = buildRequestGuardEventFromResult(reqID, userID, username, tokenID, tokenName, group, format, res)
+			if fallbackEvent != nil {
+				var tags []string
+				_ = common.UnmarshalJsonStr(fallbackEvent.RiskTags, &tags)
+				hasTriggered := false
+				for _, t := range tags {
+					if t == "empty_502_triggered" {
+						hasTriggered = true
+						break
+					}
+				}
+				if !hasTriggered {
+					tags = append(tags, "empty_502_triggered")
+					if b, err := common.Marshal(tags); err == nil {
+						fallbackEvent.RiskTags = string(b)
+					}
+				}
+			}
+		} else {
+			hashPrefix := contentHash
+			if len(hashPrefix) > 16 {
+				hashPrefix = hashPrefix[:16]
+			}
+			fallbackEvent = &model.RequestGuardEvent{
+				RequestId:        reqID,
+				CreatedAt:        common.GetTimestamp(),
+				UserId:           userID,
+				Username:         truncateRunes(username, 64),
+				TokenId:          tokenID,
+				TokenName:        truncateRunes(tokenName, 128),
+				UseGroup:         truncateRunes(group, 64),
+				ModelName:        truncateRunes(modelName, 128),
+				Protocol:         string(format),
+				NodeName:         truncateRunes(common.NodeName, 64),
+				ContentHash:      truncateRunes(hashPrefix, 32),
+				Decision:         RequestGuardDecisionAllowClean,
+				Mode:             compiled.Config.Mode,
+				RiskTags:         `["empty_502_triggered"]`,
+				MatchedRules:     "[]",
+				Shape:            "{}",
+				Empty502Attempts: attempts,
+			}
+		}
+		requestGuardAsyncWG.Add(1)
+		gopool.Go(func() {
+			defer requestGuardAsyncWG.Done()
+			if err := model.UpdateRequestGuardEventEmpty502(reqID, attempts, retryCapped, fallbackEvent); err != nil {
+				logRequestGuardPersistErr("request_guard: update empty_502 event failed: " + err.Error())
+			}
+		})
 	}
 
 	if !common.RedisEnabled || common.RDB == nil {
@@ -1026,12 +1364,21 @@ func MarkRequestGuardEmpty502RetryCapped(c *gin.Context) {
 		res.mu.Lock()
 		res.Empty502RetryCapped = true
 		attempts := res.Empty502Attempts
+		format := res.cachedFormat
+		group := res.cachedGroup
+		username := res.cachedUsername
+		tokenName := res.cachedTokenName
+		userID := res.cachedUserID
+		tokenID := res.cachedTokenID
 		res.mu.Unlock()
 		if model.DB != nil {
 			reqID := c.GetString(common.RequestIdKey)
 			if reqID != "" {
+				fallback := buildRequestGuardEventFromResult(reqID, userID, username, tokenID, tokenName, group, format, res)
+				requestGuardAsyncWG.Add(1)
 				gopool.Go(func() {
-					_ = model.UpdateRequestGuardEventEmpty502(reqID, attempts, true)
+					defer requestGuardAsyncWG.Done()
+					_ = model.UpdateRequestGuardEventEmpty502(reqID, attempts, true, fallback)
 				})
 			}
 		}
@@ -1234,7 +1581,7 @@ func hasTag(tags []string, target string) bool {
 
 func hasNonEmpty502RiskShape(tags []string) bool {
 	for _, t := range tags {
-		if t != "recent_empty_502" {
+		if t != "recent_empty_502" && t != "empty_502_triggered" {
 			return true
 		}
 	}
@@ -1350,7 +1697,9 @@ func dispatchSecondStageShadowAsync(
 	if timeout < 500*time.Millisecond {
 		timeout = 1500 * time.Millisecond
 	}
+	requestGuardAsyncWG.Add(1)
 	gopool.Go(func() {
+		defer requestGuardAsyncWG.Done()
 		bgCtx, cancel := context.WithTimeout(context.Background(), timeout+500*time.Millisecond)
 		defer cancel()
 
@@ -1407,9 +1756,21 @@ func dispatchSecondStageShadowAsync(
 		result.mu.Unlock()
 		result.SetSecondStage(verdict)
 
-		if verdict.Decision == "shadow_flag" {
+		if capture, reason := shouldCaptureSecondStageEvidence(verdict, false); capture {
 			if latest := operation_setting.GetRequestGuardConfig(); latest != nil {
-				SaveRequestGuardEvidenceSample(input.RequestID, input.SystemExcerpt, input.UserExcerpt, "shadow_flag", latest.Config)
+				SaveRequestGuardEvidence(RequestGuardEvidenceCaptureInput{
+					RequestID:     input.RequestID,
+					ContentHash:   input.ContentHash,
+					SystemText:    input.SystemExcerpt,
+					UserText:      input.UserExcerpt,
+					PreClipped:    true,
+					Decision:      verdict.Decision,
+					CaptureReason: reason,
+					Model:         input.Model,
+					UserID:        input.UserID,
+					TokenID:       input.TokenID,
+					Group:         input.Group,
+				}, latest.Config)
 			}
 		}
 
@@ -1545,7 +1906,16 @@ func buildRequestGuardEventFromResult(
 	return ev
 }
 
-var requestGuardPersistErrNextLog atomic.Int64
+var (
+	requestGuardPersistErrNextLog atomic.Int64
+	requestGuardAsyncWG           sync.WaitGroup
+)
+
+// WaitRequestGuardAsyncForTest 等待在途的风控异步协程（事件落库与 shadow_async 二审）结束，供测试消除竞态。
+func WaitRequestGuardAsyncForTest() {
+	requestGuardAsyncWG.Wait()
+	FlushRequestGuardEvidenceForTest()
+}
 
 func logRequestGuardPersistErr(msg string) {
 	now := time.Now().Unix()
@@ -1571,114 +1941,11 @@ func persistRequestGuardEventAsync(c *gin.Context, format types.RelayFormat, res
 	if ev == nil {
 		return
 	}
+	requestGuardAsyncWG.Add(1)
 	gopool.Go(func() {
+		defer requestGuardAsyncWG.Done()
 		if err := model.UpsertRequestGuardEvent(ev); err != nil {
 			logRequestGuardPersistErr("request_guard: persist event failed: " + err.Error())
 		}
 	})
-}
-
-const requestGuardEvidenceMaxBytes = 4096
-
-// RequestGuardEvidenceSample 短期抽样取证片段（仅暂存本机 Redis，TTL 到期自动销毁，绝不写入永久数据库）。
-type RequestGuardEvidenceSample struct {
-	RequestID     string `json:"request_id"`
-	SystemExcerpt string `json:"system_excerpt,omitempty"`
-	UserExcerpt   string `json:"user_excerpt,omitempty"`
-	CapturedAt    int64  `json:"captured_at"`
-	ExpiresAt     int64  `json:"expires_at"`
-	NodeName      string `json:"node_name,omitempty"`
-	Decision      string `json:"decision,omitempty"`
-}
-
-func requestGuardEvidenceRedisKey(requestID string) string {
-	id := strings.TrimSpace(requestID)
-	if id == "" {
-		return ""
-	}
-	return "req_guard:evidence:" + id
-}
-
-var requestGuardEvidenceErrNextLog atomic.Int64
-
-func logRequestGuardEvidenceErr(op string, err error) {
-	now := time.Now().Unix()
-	if next := requestGuardEvidenceErrNextLog.Load(); now >= next && requestGuardEvidenceErrNextLog.CompareAndSwap(next, now+60) {
-		common.SysLog(fmt.Sprintf("request_guard: evidence %s failed: %v", op, err))
-	}
-}
-
-// SaveRequestGuardEvidenceSample 在抽样开关开启时异步保存高风险/拦截请求的裁剪片段到本机 Redis。
-func SaveRequestGuardEvidenceSample(requestID, sysText, userText, decision string, cfg operation_setting.RequestGuardConfig) {
-	if !cfg.SecondStageEvidenceSamplingEnabled || !common.RedisEnabled || common.RDB == nil {
-		return
-	}
-	key := requestGuardEvidenceRedisKey(requestID)
-	if key == "" {
-		return
-	}
-	maxBytes := requestGuardEvidenceMaxBytes
-	if cfg.MaxExcerptBytes > 0 && cfg.MaxExcerptBytes < maxBytes {
-		maxBytes = cfg.MaxExcerptBytes
-	}
-	sysExcerpt, userExcerpt := buildReviewExcerpts(sysText, userText, maxBytes)
-	if sysExcerpt == "" && userExcerpt == "" {
-		return
-	}
-	ttlSec := cfg.SecondStageEvidenceTTLSeconds
-	if ttlSec <= 0 {
-		ttlSec = operation_setting.DefaultSecondStageEvidenceTTLSeconds
-	}
-	if ttlSec < 300 {
-		ttlSec = 300
-	}
-	if ttlSec > 86400 {
-		ttlSec = 86400
-	}
-	now := time.Now().Unix()
-	sample := RequestGuardEvidenceSample{
-		RequestID:     strings.TrimSpace(requestID),
-		SystemExcerpt: sysExcerpt,
-		UserExcerpt:   userExcerpt,
-		CapturedAt:    now,
-		ExpiresAt:     now + int64(ttlSec),
-		NodeName:      common.NodeName,
-		Decision:      decision,
-	}
-	data, err := common.Marshal(sample)
-	if err != nil {
-		return
-	}
-	gopool.Go(func() {
-		wCtx, cancel := context.WithTimeout(context.Background(), 150*time.Millisecond)
-		defer cancel()
-		if err := common.RDB.Set(wCtx, key, string(data), time.Duration(ttlSec)*time.Second).Err(); err != nil {
-			logRequestGuardEvidenceErr("set", err)
-		}
-	})
-}
-
-// GetRequestGuardEvidenceSample 从本机 Redis 读取指定请求的短期抽样片段。
-func GetRequestGuardEvidenceSample(ctx context.Context, requestID string) (*RequestGuardEvidenceSample, bool, error) {
-	if !common.RedisEnabled || common.RDB == nil {
-		return nil, false, nil
-	}
-	key := requestGuardEvidenceRedisKey(requestID)
-	if key == "" {
-		return nil, false, nil
-	}
-	rCtx, cancel := context.WithTimeout(ctx, 300*time.Millisecond)
-	defer cancel()
-	raw, err := common.RDB.Get(rCtx, key).Result()
-	if err != nil {
-		if errors.Is(err, redis.Nil) {
-			return nil, false, nil
-		}
-		return nil, false, err
-	}
-	var sample RequestGuardEvidenceSample
-	if err := common.UnmarshalJsonStr(raw, &sample); err != nil {
-		return nil, false, err
-	}
-	return &sample, true, nil
 }

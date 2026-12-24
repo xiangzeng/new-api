@@ -704,7 +704,7 @@ export function GuardConfigPanel({
               </div>
               <p className='text-muted-foreground text-xs leading-relaxed'>
                 {t(
-                  'Turn on temporarily while tuning AI rules. Only blocked or high-risk request excerpts (max 4KB) are held in the handling node’s local Redis and auto-deleted when TTL expires. Never stored in PostgreSQL; Root only.'
+                  'Deduplicated by content_hash and redacted before saving. Captures blocked, high-risk, risk_level=block, and empty-completion 502 excerpts (aligned up to 16KB) in local Redis + daily JSONL archive. Never stored in PostgreSQL; Admins can view & export.'
                 )}
               </p>
 
@@ -754,7 +754,137 @@ export function GuardConfigPanel({
                   <NativeSelectOption value='86400'>
                     {t('24 hours')}
                   </NativeSelectOption>
+                  <NativeSelectOption value='259200'>
+                    {t('3 days')}
+                  </NativeSelectOption>
+                  <NativeSelectOption value='604800'>
+                    {t('7 days')}
+                  </NativeSelectOption>
                 </NativeSelect>
+              </div>
+
+              <div className='flex items-center justify-between gap-2'>
+                <Label htmlFor='rg-evidence-max-bytes' className='text-xs'>
+                  {t('Excerpt size cap')}
+                </Label>
+                <NativeSelect
+                  id='rg-evidence-max-bytes'
+                  size='sm'
+                  disabled={!canEdit}
+                  value={String(draft.second_stage_evidence_max_bytes ?? 0)}
+                  onChange={(e) =>
+                    patch(
+                      'second_stage_evidence_max_bytes',
+                      Number.parseInt(e.target.value, 10) || 0
+                    )
+                  }
+                >
+                  <NativeSelectOption value='0'>
+                    {t('Auto (match Jev, max 16KB)')}
+                  </NativeSelectOption>
+                  <NativeSelectOption value='4096'>4 KB</NativeSelectOption>
+                  <NativeSelectOption value='8192'>8 KB</NativeSelectOption>
+                  <NativeSelectOption value='16384'>16 KB</NativeSelectOption>
+                </NativeSelect>
+              </div>
+
+              <div className='space-y-2 border-t pt-2.5'>
+                <div className='flex items-center justify-between gap-2'>
+                  <span className='text-xs font-medium'>
+                    {t('Peer Nodes (Cross-node Fetch & Export)')}
+                  </span>
+                  {canEdit && (
+                    <Button
+                      type='button'
+                      size='sm'
+                      variant='outline'
+                      className='h-6 gap-1 px-2 text-[11px]'
+                      disabled={
+                        (draft.second_stage_evidence_peer_nodes?.length ?? 0) >=
+                        8
+                      }
+                      onClick={() => {
+                        const prev = draft.second_stage_evidence_peer_nodes ?? []
+                        patch('second_stage_evidence_peer_nodes', [
+                          ...prev,
+                          { node_prefix: '', base_url: '' },
+                        ])
+                      }}
+                    >
+                      <Plus className='size-3' />
+                      {t('Add')}
+                    </Button>
+                  )}
+                </div>
+                {(draft.second_stage_evidence_peer_nodes ?? []).length === 0 ? (
+                  <p className='text-muted-foreground text-[11px]'>
+                    {t(
+                      'Optional. Add prefixes like "hk" / "us" with their base URLs so Root can inspect and export samples across nodes.'
+                    )}
+                  </p>
+                ) : (
+                  <div className='space-y-1.5'>
+                    {(draft.second_stage_evidence_peer_nodes ?? []).map(
+                      (peer, idx) => (
+                        <div
+                          key={`${idx}-${peer.node_prefix}`}
+                          className='flex items-center gap-1.5'
+                        >
+                          <Input
+                            className='h-7 w-20 text-xs font-mono'
+                            placeholder='us'
+                            disabled={!canEdit}
+                            value={peer.node_prefix}
+                            onChange={(e) => {
+                              const next = [
+                                ...(draft.second_stage_evidence_peer_nodes ??
+                                  []),
+                              ]
+                              next[idx] = {
+                                ...next[idx],
+                                node_prefix: e.target.value,
+                              }
+                              patch('second_stage_evidence_peer_nodes', next)
+                            }}
+                          />
+                          <Input
+                            className='h-7 flex-1 text-xs font-mono'
+                            placeholder='https://us.relayaicheap.com'
+                            disabled={!canEdit}
+                            value={peer.base_url}
+                            onChange={(e) => {
+                              const next = [
+                                ...(draft.second_stage_evidence_peer_nodes ??
+                                  []),
+                              ]
+                              next[idx] = {
+                                ...next[idx],
+                                base_url: e.target.value,
+                              }
+                              patch('second_stage_evidence_peer_nodes', next)
+                            }}
+                          />
+                          {canEdit && (
+                            <Button
+                              type='button'
+                              size='icon'
+                              variant='ghost'
+                              className='h-7 w-7 shrink-0'
+                              onClick={() => {
+                                const next = (
+                                  draft.second_stage_evidence_peer_nodes ?? []
+                                ).filter((_, i) => i !== idx)
+                                patch('second_stage_evidence_peer_nodes', next)
+                              }}
+                            >
+                              <Trash2 className='size-3.5' />
+                            </Button>
+                          )}
+                        </div>
+                      )
+                    )}
+                  </div>
+                )}
               </div>
             </div>
           </div>
