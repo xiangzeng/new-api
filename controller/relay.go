@@ -603,6 +603,7 @@ func processChannelError(c *gin.Context, channelError types.ChannelError, err *t
 		}
 		service.AppendChannelAffinityAdminInfo(c, adminInfo)
 		service.AppendRequestGuardAdminInfo(c, adminInfo)
+		service.AppendClientRoutingAdminInfo(c, adminInfo)
 		logContent := err.MaskSensitiveErrorWithStatusCode()
 		if rewritten := service.RewriteUpstreamAccountInsufficientError(err); rewritten != err {
 			// 用户日志页只显示改写后的提示，上游原文仅管理员可见

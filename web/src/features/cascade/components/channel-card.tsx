@@ -16,12 +16,13 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 
 For commercial licensing, please contact support@quantumnous.com
 */
-import { GripVertical, History, RotateCcw } from 'lucide-react'
+import { GripVertical, History, RotateCcw, ShieldCheck } from 'lucide-react'
 import { useState } from 'react'
 import { useTranslation } from 'react-i18next'
 
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
+import { DropdownMenuItem, DropdownMenuSeparator } from '@/components/ui/dropdown-menu'
 import {
   Tooltip,
   TooltipContent,
@@ -33,9 +34,19 @@ import { ChannelRowActions } from '@/features/channels/components/data-table-row
 import type { Channel } from '@/features/channels/types'
 import { cn } from '@/lib/utils'
 
+import {
+  CLIENT_PROFILE_LIST,
+  getClientProfileMeta,
+} from '../lib/client-profiles'
 import { formatMs, formatPercent } from '../lib/format'
 import { isDailyQuotaReached } from '../lib/limits'
-import type { CascadeChannel, CascadeChannelMetrics } from '../types'
+import type {
+  CascadeChannel,
+  CascadeChannelMetrics,
+  ClientRoutingMode,
+  EffectiveChannelClientRoutingPolicy,
+} from '../types'
+import { ClientRoutingDialog } from './client-routing-dialog'
 import { HealthEventsDialog } from './health-events-dialog'
 import { LimitRow } from './limit-row'
 import { UsedQuotaRow } from './used-quota-row'
@@ -120,10 +131,168 @@ function CacheRow({ metrics }: { metrics?: CascadeChannelMetrics }) {
   )
 }
 
+function ClientPolicyBadge({
+  policy,
+}: {
+  policy?: EffectiveChannelClientRoutingPolicy
+}) {
+  const { t } = useTranslation()
+  if (!policy || policy.mode === 'off' || policy.allowed_client_profiles.length === 0) {
+    return null
+  }
+  const first = getClientProfileMeta(policy.allowed_client_profiles[0])
+  const extra = policy.allowed_client_profiles.length - 1
+  const shortLabel =
+    extra > 0 ? `${t(first.shortKey)} +${extra}` : t(first.shortKey)
+
+  if (policy.mode === 'enforce') {
+    return (
+      <Badge variant='default' className='h-5 px-1.5 text-[10px]'>
+        {t('Only {{label}}', { label: shortLabel })}
+      </Badge>
+    )
+  }
+  return (
+    <Badge
+      variant='outline'
+      className='h-5 border-dashed border-amber-500/60 px-1.5 text-[10px] text-amber-700 dark:text-amber-300'
+    >
+      {t('Observe {{label}}', { label: shortLabel })}
+    </Badge>
+  )
+}
+
+function ClientPurityStrip({ channel }: { channel: CascadeChannel }) {
+  const { t } = useTranslation()
+  const stats = channel.client_profile_stats
+  const policy = channel.client_routing_policy
+  const hasPolicy =
+    policy &&
+    policy.mode !== 'off' &&
+    policy.allowed_client_profiles.length > 0
+  if (!stats && !hasPolicy) return null
+
+  const total = stats?.total ?? 0
+  const detoured = stats?.detoured ?? 0
+  const shadowDetoured = stats?.shadow_detoured ?? 0
+  const counts = stats?.counts ?? {}
+
+  if (total === 0) {
+    return (
+      <div className='text-muted-foreground mt-2 border-t border-dashed pt-1.5 text-[11px]'>
+        <div className='flex items-center justify-between'>
+          <span>{t('Traffic purity (1h)')}</span>
+          <span>
+            {detoured > 0
+              ? `${t('Detoured')} ${detoured}`
+              : t('No traffic yet')}
+          </span>
+        </div>
+      </div>
+    )
+  }
+
+  const nonZero = CLIENT_PROFILE_LIST.map((meta) => ({
+    meta,
+    count: counts[meta.key] ?? 0,
+  })).filter((item) => item.count > 0)
+
+  let rightText = ''
+  if (policy?.mode === 'enforce' && detoured > 0) {
+    rightText = `${t('Detoured')} ${formatPercent(detoured / (total + detoured))}`
+  } else if (policy?.mode === 'shadow' && shadowDetoured > 0) {
+    rightText = `${t('Would detour')} ${formatPercent(shadowDetoured / total)}`
+  } else if (hasPolicy) {
+    const allowedSet = new Set(policy.allowed_client_profiles)
+    const pureCount = nonZero
+      .filter((item) => allowedSet.has(item.meta.key))
+      .reduce((acc, item) => acc + item.count, 0)
+    rightText = `${t('Purity')} ${formatPercent(pureCount / total)}`
+  } else {
+    const top = [...nonZero].sort((a, b) => b.count - a.count)[0]
+    rightText = top
+      ? `${t(top.meta.shortKey)} ${formatPercent(top.count / total)}`
+      : ''
+  }
+
+  const summaryText = [...nonZero]
+    .sort((a, b) => b.count - a.count)
+    .slice(0, 3)
+    .map((item) => `${t(item.meta.shortKey)} ${formatPercent(item.count / total)}`)
+    .join(' · ')
+
+  return (
+    <Tooltip>
+      <TooltipTrigger
+        render={
+          <div className='mt-2 cursor-help border-t border-dashed pt-1.5' />
+        }
+      >
+        <div className='text-muted-foreground mb-1 flex items-center justify-between text-[11px]'>
+          <span>
+            {t('Traffic (1h · {{count}})', { count: total.toLocaleString() })}
+          </span>
+          <span className='text-foreground font-mono font-medium'>
+            {rightText}
+          </span>
+        </div>
+        <div className='bg-muted flex h-1.5 overflow-hidden rounded-full'>
+          {nonZero.map((item) => (
+            <span
+              key={item.meta.key}
+              className={cn(
+                'h-full border-r border-background last:border-r-0',
+                item.meta.barClass
+              )}
+              style={{ width: `${(item.count / total) * 100}%` }}
+            />
+          ))}
+        </div>
+        <div className='text-muted-foreground mt-1 truncate text-[10px]'>
+          {summaryText}
+        </div>
+      </TooltipTrigger>
+      <TooltipContent side='bottom' align='start' className='space-y-1 text-xs'>
+        {nonZero.map((item) => (
+          <div
+            key={item.meta.key}
+            className='flex items-center justify-between gap-4'
+          >
+            <span className='inline-flex items-center gap-1.5'>
+              <span
+                className={cn('size-2 rounded-[2px]', item.meta.dotClass)}
+              />
+              {t(item.meta.labelKey)}
+            </span>
+            <span className='font-mono'>
+              {item.count.toLocaleString()} ({formatPercent(item.count / total, 1)})
+            </span>
+          </div>
+        ))}
+        {detoured > 0 && (
+          <div className='border-t border-current/20 pt-1 text-[10px]'>
+            {t('Enforce detoured {{count}} requests', {
+              count: detoured.toLocaleString(),
+            })}
+          </div>
+        )}
+        {shadowDetoured > 0 && (
+          <div className='border-t border-current/20 pt-1 text-[10px]'>
+            {t('Shadow would detour {{count}} requests', {
+              count: shadowDetoured.toLocaleString(),
+            })}
+          </div>
+        )}
+      </TooltipContent>
+    </Tooltip>
+  )
+}
+
 type ChannelCardProps = {
   channel: CascadeChannel
   /** 所在泳道的分组名：RPM 水位线按分组独立设置 */
   group: string
+  globalClientRoutingMode?: ClientRoutingMode
   fullChannel?: Channel
   index: number
   recoveryTarget: number
@@ -188,6 +357,7 @@ function HealthBadge({
 export function ChannelCard({
   channel,
   group,
+  globalClientRoutingMode = 'off',
   fullChannel,
   index,
   recoveryTarget,
@@ -200,11 +370,19 @@ export function ChannelCard({
 }: ChannelCardProps) {
   const { t } = useTranslation()
   const [eventsOpen, setEventsOpen] = useState(false)
+  const [routingDialogOpen, setRoutingDialogOpen] = useState(false)
   const tripped =
     channel.health?.state === 'cooling' || channel.health?.state === 'probing'
   const enabled = channel.status === CHANNEL_STATUS_ENABLED
   // 今日额度已满：级联选路等同禁用到次日 0 点，卡片按禁用样式淡化
   const quotaReached = enabled && isDailyQuotaReached(channel)
+  const policyMode = channel.client_routing_policy?.channel_mode ?? 'off'
+  let policyMenuBadge = t('Off')
+  if (policyMode === 'enforce') {
+    policyMenuBadge = t('Enforce')
+  } else if (policyMode === 'shadow') {
+    policyMenuBadge = t('Shadow')
+  }
 
   return (
     // 卡片内的 tooltip 统一走 delay 0（Base UI 默认 600ms，悬停要空等半秒），
@@ -248,8 +426,9 @@ export function ChannelCard({
           <UsedQuotaRow fullChannel={fullChannel} />
         </div>
         <div className='mt-2 flex items-center justify-between gap-2'>
-          <div className='flex min-w-0 items-center gap-1.5'>
+          <div className='flex min-w-0 flex-wrap items-center gap-1.5'>
             <HealthBadge channel={channel} recoveryTarget={recoveryTarget} />
+            <ClientPolicyBadge policy={channel.client_routing_policy} />
             {quotaReached && (
               <Tooltip>
                 <TooltipTrigger render={<span className='flex' />}>
@@ -299,6 +478,7 @@ export function ChannelCard({
         <LimitRow channel={channel} group={group} />
         <MetricsRow metrics={channel.metrics} />
         <CacheRow metrics={channel.metrics} />
+        <ClientPurityStrip channel={channel} />
         {eventsOpen && (
           <HealthEventsDialog
             channelId={channel.id}
@@ -306,6 +486,17 @@ export function ChannelCard({
             metrics={channel.metrics}
             open={eventsOpen}
             onOpenChange={setEventsOpen}
+          />
+        )}
+        {routingDialogOpen && (
+          <ClientRoutingDialog
+            channelId={channel.id}
+            channelName={channel.name}
+            group={group}
+            policy={channel.client_routing_policy}
+            globalMode={globalClientRoutingMode}
+            open={routingDialogOpen}
+            onOpenChange={setRoutingDialogOpen}
           />
         )}
         {/* 操作区屏蔽拖拽，避免误触发卡片排序 */}
@@ -319,7 +510,29 @@ export function ChannelCard({
         >
           {fullChannel ? (
             <ChannelRowActionsLayoutContext.Provider value='card'>
-              <ChannelRowActions channel={fullChannel} />
+              <ChannelRowActions
+                channel={fullChannel}
+                extraMenuItems={
+                  <>
+                    <DropdownMenuSeparator />
+                    <DropdownMenuItem
+                      onClick={() => setRoutingDialogOpen(true)}
+                      className='flex items-center justify-between gap-2'
+                    >
+                      <span className='inline-flex items-center gap-1.5'>
+                        <ShieldCheck className='size-3.5' />
+                        {t('Client Admission Routing')}
+                      </span>
+                      <Badge
+                        variant='outline'
+                        className='h-4 px-1 text-[10px] font-normal'
+                      >
+                        {policyMenuBadge}
+                      </Badge>
+                    </DropdownMenuItem>
+                  </>
+                }
+              />
             </ChannelRowActionsLayoutContext.Provider>
           ) : (
             <span className='block h-8' />

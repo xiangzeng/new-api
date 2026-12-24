@@ -82,7 +82,7 @@ func SetRelayRouter(router *gin.Engine) {
 	{
 		//http router
 		httpRouter := relayV1Router.Group("")
-		httpRouter.Use(middleware.RequestGuard(), middleware.AntiDistill(), middleware.Distribute())
+		httpRouter.Use(middleware.RequestGuard(), middleware.AntiDistill(), middleware.ClientProfile(), middleware.Distribute())
 
 		// claude related routes
 		httpRouter.POST("/messages", func(c *gin.Context) {

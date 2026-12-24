@@ -17,7 +17,14 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 For commercial licensing, please contact support@quantumnous.com
 */
 import { useMutation, useQueryClient } from '@tanstack/react-query'
-import { ArrowRight, RotateCcw, Trash2 } from 'lucide-react'
+import {
+  ArrowRight,
+  ChevronDown,
+  ChevronUp,
+  ListFilter,
+  RotateCcw,
+  Trash2,
+} from 'lucide-react'
 import { Fragment, useRef, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import { toast } from 'sonner'
@@ -47,12 +54,20 @@ import {
   resetCascadeChannelHealth,
   resetCascadeGroupAffinity,
 } from '../api'
-import type { CascadeChannel, CascadeGroup } from '../types'
+import type {
+  CascadeChannel,
+  CascadeGroup,
+  ClientRoutingMode,
+  ClientRoutingWindow,
+} from '../types'
 import { ChannelCard } from './channel-card'
+import { ClientRoutingPanel } from './client-routing-panel'
+import { ClientRoutingSamplesSheet } from './client-routing-samples-sheet'
 
 type CascadeLaneProps = {
   group: CascadeGroup
   recoveryTarget: number
+  globalClientRoutingMode?: ClientRoutingMode
   fullChannelsById: Map<number, Channel>
   /** 展示顺序（服务端顺序与页面级未保存调整合并后），由父级统一维护 */
   ids: number[]
@@ -62,6 +77,7 @@ type CascadeLaneProps = {
 export function CascadeLane({
   group,
   recoveryTarget,
+  globalClientRoutingMode = 'off',
   fullChannelsById,
   ids,
   onReorder,
@@ -72,6 +88,15 @@ export function CascadeLane({
   const [draggingId, setDraggingId] = useState<number | null>(null)
   const [purgeOpen, setPurgeOpen] = useState(false)
   const [resetAffinityOpen, setResetAffinityOpen] = useState(false)
+  const [routingExpanded, setRoutingExpanded] = useState(() =>
+    group.channels.some(
+      (ch) =>
+        (ch.client_routing_policy?.allowed_client_profiles?.length ?? 0) > 0
+    )
+  )
+  const [routingWindow, setRoutingWindow] = useState<ClientRoutingWindow>('1h')
+  const [samplesOpen, setSamplesOpen] = useState(false)
+  const [samplesInitialProfile, setSamplesInitialProfile] = useState('')
   const dragIndexRef = useRef<number | null>(null)
 
   const channelsById = new Map<number, CascadeChannel>(
@@ -214,15 +239,42 @@ export function CascadeLane({
           </>
         )}
         {!group.orphan && (
-          <Button
-            variant='ghost'
-            size='sm'
-            className='ml-auto h-6 px-2 text-xs'
-            onClick={() => setResetAffinityOpen(true)}
-          >
-            <RotateCcw className='size-3' />
-            {t('Re-place by current order')}
-          </Button>
+          <>
+            <Button
+              variant='outline'
+              size='sm'
+              className='h-6 px-2 text-xs'
+              onClick={() => setRoutingExpanded((prev) => !prev)}
+            >
+              {t('Routing overview')}
+              {routingExpanded ? (
+                <ChevronUp className='size-3' />
+              ) : (
+                <ChevronDown className='size-3' />
+              )}
+            </Button>
+            <Button
+              variant='outline'
+              size='sm'
+              className='h-6 px-2 text-xs'
+              onClick={() => {
+                setSamplesInitialProfile('')
+                setSamplesOpen(true)
+              }}
+            >
+              <ListFilter className='size-3' />
+              {t('Samples')}
+            </Button>
+            <Button
+              variant='ghost'
+              size='sm'
+              className='ml-auto h-6 px-2 text-xs'
+              onClick={() => setResetAffinityOpen(true)}
+            >
+              <RotateCcw className='size-3' />
+              {t('Re-place by current order')}
+            </Button>
+          </>
         )}
       </div>
       <div className='flex items-stretch gap-2 overflow-x-auto pb-2'>
@@ -240,6 +292,7 @@ export function CascadeLane({
               <ChannelCard
                 channel={channel}
                 group={group.name}
+                globalClientRoutingMode={globalClientRoutingMode}
                 fullChannel={fullChannelsById.get(id)}
                 index={index}
                 recoveryTarget={recoveryTarget}
@@ -260,6 +313,30 @@ export function CascadeLane({
           )
         })}
       </div>
+
+      {!group.orphan && routingExpanded && (
+        <ClientRoutingPanel
+          group={group.name}
+          channels={group.channels}
+          windowRange={routingWindow}
+          onWindowChange={setRoutingWindow}
+          onSelectProfile={(profile) => {
+            setSamplesInitialProfile(profile)
+            setSamplesOpen(true)
+          }}
+        />
+      )}
+
+      {!group.orphan && (
+        <ClientRoutingSamplesSheet
+          group={group.name}
+          channels={group.channels}
+          windowRange={routingWindow}
+          initialProfile={samplesInitialProfile}
+          open={samplesOpen}
+          onOpenChange={setSamplesOpen}
+        />
+      )}
 
       <AlertDialog open={resetAffinityOpen} onOpenChange={setResetAffinityOpen}>
         <AlertDialogContent>

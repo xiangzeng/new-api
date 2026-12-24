@@ -38,6 +38,10 @@ type cascadeChannelItem struct {
 	DailyQuotaCap int64 `json:"daily_quota_cap"`
 	// TodayUsedQuota 该渠道今天（服务器本地时间 0 点起）累计消耗（quota 单位）
 	TodayUsedQuota int64 `json:"today_used_quota"`
+	// ClientRoutingPolicy 该渠道在本分组生效的客户端画像准入策略
+	ClientRoutingPolicy *operation_setting.EffectiveChannelClientRoutingPolicy `json:"client_routing_policy,omitempty"`
+	// ClientProfileStats 该渠道在本分组近 1h 的客户端画像构成（供卡片迷你堆叠条）
+	ClientProfileStats *service.ChannelClientProfileSummary `json:"client_profile_stats,omitempty"`
 }
 
 type cascadeGroupItem struct {
@@ -115,6 +119,12 @@ func GetCascadeOverview(c *gin.Context) {
 			groupItem := item
 			groupItem.Rpm = rpmSnapshot[group][channel.Id]
 			groupItem.RpmWatermark = operation_setting.GetGroupChannelRpmWatermark(group, channel.Id)
+			policy := operation_setting.ResolveChannelClientRoutingPolicy(group, channel.Id)
+			if policy.Scope != "none" || len(policy.AllowedClientProfiles) > 0 {
+				policyCopy := policy
+				groupItem.ClientRoutingPolicy = &policyCopy
+			}
+			groupItem.ClientProfileStats = service.GetChannelClientProfileSummary1h(group, channel.Id)
 			groupMap[group] = append(groupMap[group], groupItem)
 		}
 	}
@@ -486,6 +496,26 @@ func PurgeCascadeGroup(c *gin.Context) {
 		}
 	}
 
+	// 该组的客户端准入分组覆盖一并清掉
+	if groupPolicies := operation_setting.GetCascadeClientRoutingSetting().GroupChannelPolicies; groupPolicies[group] != nil {
+		remaining := make(map[string]map[int]operation_setting.ChannelClientRoutingPolicy, len(groupPolicies))
+		for name, policies := range groupPolicies {
+			if name == group {
+				continue
+			}
+			remaining[name] = policies
+		}
+		value, marshalErr := common.Marshal(remaining)
+		if marshalErr != nil {
+			c.JSON(http.StatusOK, gin.H{"success": false, "message": marshalErr.Error()})
+			return
+		}
+		if updateErr := model.UpdateOption("cascade_client_routing.group_channel_policies", string(value)); updateErr != nil {
+			c.JSON(http.StatusOK, gin.H{"success": false, "message": updateErr.Error()})
+			return
+		}
+	}
+
 	// 展示顺序里的同名分组也一并摘掉，别留死组名占位
 	sequence := operation_setting.GetCascadeGroupSequence()
 	if slices.Contains(sequence, group) {
@@ -570,4 +600,199 @@ func GetCascadeChannelHealthEvents(c *gin.Context) {
 		return
 	}
 	c.JSON(http.StatusOK, gin.H{"success": true, "message": "", "data": result})
+}
+
+// GetCascadeClientRoutingStats 返回客户端画像分流统计与脱敏抽样明细。
+// 参数：window (15m|1h|today)、group、channel_id、profile、only_detour、sample_limit。
+func GetCascadeClientRoutingStats(c *gin.Context) {
+	channelId := 0
+	if raw := strings.TrimSpace(c.Query("channel_id")); raw != "" {
+		parsed, err := strconv.Atoi(raw)
+		if err != nil || parsed < 0 {
+			c.JSON(http.StatusOK, gin.H{"success": false, "message": "参数错误: 非法渠道 ID"})
+			return
+		}
+		channelId = parsed
+	}
+	sampleLimit := 50
+	if raw := strings.TrimSpace(c.Query("sample_limit")); raw != "" {
+		parsed, err := strconv.Atoi(raw)
+		if err != nil || parsed <= 0 {
+			c.JSON(http.StatusOK, gin.H{"success": false, "message": "参数错误: sample_limit 必须为正整数"})
+			return
+		}
+		sampleLimit = parsed
+	}
+	onlyDetour := c.Query("only_detour") == "true" || c.Query("only_detour") == "1"
+
+	resp := service.GetClientRoutingStats(service.ClientRoutingStatsQuery{
+		Window:      c.Query("window"),
+		Group:       c.Query("group"),
+		ChannelID:   channelId,
+		Profile:     c.Query("profile"),
+		OnlyDetour:  onlyDetour,
+		SampleLimit: sampleLimit,
+	})
+	c.JSON(http.StatusOK, gin.H{"success": true, "message": "", "data": resp})
+}
+
+type clientRoutingPolicyItem struct {
+	Scope                 string   `json:"scope"` // channel | group
+	ChannelId             int      `json:"channel_id"`
+	Group                 string   `json:"group"`
+	Mode                  string   `json:"mode"` // off | shadow | enforce
+	AllowedClientProfiles []string `json:"allowed_client_profiles"`
+}
+
+type clientRoutingPolicyRequest struct {
+	Policies []clientRoutingPolicyItem `json:"policies"`
+}
+
+type cascadeClientRoutingPolicyMaps struct {
+	ChannelPolicies      map[int]operation_setting.ChannelClientRoutingPolicy
+	GroupChannelPolicies map[string]map[int]operation_setting.ChannelClientRoutingPolicy
+}
+
+func cloneClientRoutingPolicyMaps(src cascadeClientRoutingPolicyMaps) cascadeClientRoutingPolicyMaps {
+	dst := cascadeClientRoutingPolicyMaps{
+		ChannelPolicies:      make(map[int]operation_setting.ChannelClientRoutingPolicy, len(src.ChannelPolicies)),
+		GroupChannelPolicies: make(map[string]map[int]operation_setting.ChannelClientRoutingPolicy, len(src.GroupChannelPolicies)),
+	}
+	for chID, p := range src.ChannelPolicies {
+		dst.ChannelPolicies[chID] = operation_setting.ChannelClientRoutingPolicy{
+			Mode:                  p.Mode,
+			AllowedClientProfiles: slices.Clone(p.AllowedClientProfiles),
+		}
+	}
+	for g, m := range src.GroupChannelPolicies {
+		copied := make(map[int]operation_setting.ChannelClientRoutingPolicy, len(m))
+		for chID, p := range m {
+			copied[chID] = operation_setting.ChannelClientRoutingPolicy{
+				Mode:                  p.Mode,
+				AllowedClientProfiles: slices.Clone(p.AllowedClientProfiles),
+			}
+		}
+		dst.GroupChannelPolicies[g] = copied
+	}
+	return dst
+}
+
+// mergeClientRoutingPolicies 合并渠道/分组级客户端准入策略（不就地修改线上配置本体）。
+func mergeClientRoutingPolicies(current cascadeClientRoutingPolicyMaps, items []clientRoutingPolicyItem) (cascadeClientRoutingPolicyMaps, error) {
+	next := cloneClientRoutingPolicyMaps(current)
+	for _, item := range items {
+		if item.ChannelId <= 0 {
+			return cascadeClientRoutingPolicyMaps{}, errors.New("参数错误: 非法渠道 ID")
+		}
+		scope := strings.ToLower(strings.TrimSpace(item.Scope))
+		if scope == "" {
+			scope = "channel"
+		}
+		if scope != "channel" && scope != "group" {
+			return cascadeClientRoutingPolicyMaps{}, errors.New("参数错误: scope 仅支持 channel 或 group")
+		}
+		group := strings.TrimSpace(item.Group)
+		if scope == "group" && group == "" {
+			return cascadeClientRoutingPolicyMaps{}, errors.New("参数错误: 分组级覆盖需指定分组名")
+		}
+		rawMode := strings.ToLower(strings.TrimSpace(item.Mode))
+		if rawMode != "" &&
+			rawMode != operation_setting.ClientRoutingModeOff &&
+			rawMode != operation_setting.ClientRoutingModeShadow &&
+			rawMode != operation_setting.ClientRoutingModeEnforce {
+			return cascadeClientRoutingPolicyMaps{}, errors.New("参数错误: 非法运行模式")
+		}
+		mode := operation_setting.NormalizeClientRoutingMode(rawMode)
+		allowed := operation_setting.NormalizeClientProfiles(item.AllowedClientProfiles)
+		for _, p := range item.AllowedClientProfiles {
+			if strings.TrimSpace(p) != "" && !operation_setting.IsValidClientProfile(p) {
+				return cascadeClientRoutingPolicyMaps{}, errors.New("参数错误: 包含非法客户端画像 " + p)
+			}
+		}
+
+		clearEntry := mode == operation_setting.ClientRoutingModeOff && len(allowed) == 0
+		if scope == "group" {
+			if clearEntry {
+				if m, ok := next.GroupChannelPolicies[group]; ok {
+					delete(m, item.ChannelId)
+					if len(m) == 0 {
+						delete(next.GroupChannelPolicies, group)
+					}
+				}
+			} else {
+				if next.GroupChannelPolicies[group] == nil {
+					next.GroupChannelPolicies[group] = make(map[int]operation_setting.ChannelClientRoutingPolicy)
+				}
+				next.GroupChannelPolicies[group][item.ChannelId] = operation_setting.ChannelClientRoutingPolicy{
+					Mode:                  mode,
+					AllowedClientProfiles: allowed,
+				}
+			}
+			continue
+		}
+
+		// scope == "channel"：写入渠道级默认；若同时传入了分组名，则清除该分组的旧覆盖项，避免保存后被遮挡
+		if group != "" {
+			if m, ok := next.GroupChannelPolicies[group]; ok {
+				delete(m, item.ChannelId)
+				if len(m) == 0 {
+					delete(next.GroupChannelPolicies, group)
+				}
+			}
+		}
+		if clearEntry {
+			delete(next.ChannelPolicies, item.ChannelId)
+		} else {
+			next.ChannelPolicies[item.ChannelId] = operation_setting.ChannelClientRoutingPolicy{
+				Mode:                  mode,
+				AllowedClientProfiles: allowed,
+			}
+		}
+	}
+	return next, nil
+}
+
+// UpdateCascadeClientRoutingPolicy 保存单个或批量渠道/分组的客户端画像准入策略。
+func UpdateCascadeClientRoutingPolicy(c *gin.Context) {
+	var req clientRoutingPolicyRequest
+	if err := c.ShouldBindJSON(&req); err != nil {
+		c.JSON(http.StatusOK, gin.H{"success": false, "message": "参数错误: " + err.Error()})
+		return
+	}
+	if len(req.Policies) == 0 {
+		c.JSON(http.StatusOK, gin.H{"success": false, "message": "参数错误: policies 为空"})
+		return
+	}
+
+	setting := operation_setting.GetCascadeClientRoutingSetting()
+	next, err := mergeClientRoutingPolicies(cascadeClientRoutingPolicyMaps{
+		ChannelPolicies:      setting.ChannelPolicies,
+		GroupChannelPolicies: setting.GroupChannelPolicies,
+	}, req.Policies)
+	if err != nil {
+		c.JSON(http.StatusOK, gin.H{"success": false, "message": err.Error()})
+		return
+	}
+
+	channelVal, err := common.Marshal(next.ChannelPolicies)
+	if err != nil {
+		c.JSON(http.StatusOK, gin.H{"success": false, "message": err.Error()})
+		return
+	}
+	if err := model.UpdateOption("cascade_client_routing.channel_policies", string(channelVal)); err != nil {
+		c.JSON(http.StatusOK, gin.H{"success": false, "message": err.Error()})
+		return
+	}
+
+	groupVal, err := common.Marshal(next.GroupChannelPolicies)
+	if err != nil {
+		c.JSON(http.StatusOK, gin.H{"success": false, "message": err.Error()})
+		return
+	}
+	if err := model.UpdateOption("cascade_client_routing.group_channel_policies", string(groupVal)); err != nil {
+		c.JSON(http.StatusOK, gin.H{"success": false, "message": err.Error()})
+		return
+	}
+
+	c.JSON(http.StatusOK, gin.H{"success": true, "message": ""})
 }

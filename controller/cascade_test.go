@@ -248,3 +248,39 @@ func TestBackpressure529RetryNoTripNoDisableAndRetryAfter(t *testing.T) {
 	assert.True(t, model.IsChannelHealthAvailable(9991), "529 满槽绝不可触发级联熔断")
 	assert.False(t, service.ShouldDisableChannel(parsedErr), "529 满槽绝不可触发自动禁用")
 }
+
+func TestMergeClientRoutingPolicies(t *testing.T) {
+	current := cascadeClientRoutingPolicyMaps{
+		ChannelPolicies: map[int]operation_setting.ChannelClientRoutingPolicy{
+			74: {Mode: operation_setting.ClientRoutingModeShadow, AllowedClientProfiles: []string{"codex_cli"}},
+		},
+		GroupChannelPolicies: map[string]map[int]operation_setting.ChannelClientRoutingPolicy{
+			"codex": {74: {Mode: operation_setting.ClientRoutingModeEnforce, AllowedClientProfiles: []string{"codex_cli"}}},
+		},
+	}
+
+	// 保存渠道级并携带 group="codex" 时，应清掉同组旧覆盖，避免保存后仍被旧覆盖遮挡
+	next, err := mergeClientRoutingPolicies(current, []clientRoutingPolicyItem{
+		{Scope: "channel", ChannelId: 74, Group: "codex", Mode: "enforce", AllowedClientProfiles: []string{"codex_cli", "cursor_cline"}},
+	})
+	require.NoError(t, err)
+	assert.Equal(t, []string{"codex_cli", "cursor_cline"}, next.ChannelPolicies[74].AllowedClientProfiles)
+	assert.Empty(t, next.GroupChannelPolicies)
+	// 入参不被就地修改
+	assert.Equal(t, "shadow", current.ChannelPolicies[74].Mode)
+
+	// 重置为 off + 空列表应删键不留残渣
+	next, err = mergeClientRoutingPolicies(next, []clientRoutingPolicyItem{
+		{Scope: "channel", ChannelId: 74, Mode: "off", AllowedClientProfiles: nil},
+	})
+	require.NoError(t, err)
+	assert.Empty(t, next.ChannelPolicies)
+
+	// 非法参数拒绝
+	_, err = mergeClientRoutingPolicies(current, []clientRoutingPolicyItem{{Scope: "group", ChannelId: 74, Mode: "enforce"}})
+	assert.Error(t, err)
+	_, err = mergeClientRoutingPolicies(current, []clientRoutingPolicyItem{{Scope: "channel", ChannelId: 74, Mode: "bad"}})
+	assert.Error(t, err)
+	_, err = mergeClientRoutingPolicies(current, []clientRoutingPolicyItem{{Scope: "channel", ChannelId: 74, Mode: "enforce", AllowedClientProfiles: []string{"invalid_bot"}}})
+	assert.Error(t, err)
+}

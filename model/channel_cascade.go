@@ -19,11 +19,23 @@ import (
 // 归属流量同用硬顶，否则软水位线会把新落位用户永久分给备用渠道（见 cascade-failover.md §2.4）。
 // 详见 docs/channel/cascade-failover.md
 
+// CascadeSelectOptions 级联选路扩展参数（客户端画像准入过滤与观测回调）。
+type CascadeSelectOptions struct {
+	ClientProfile    string
+	OnClientSkip     func(channelId int, shadow bool)
+	OnFallbackBypass func(channelId int)
+}
+
 // GetCascadeSatisfiedChannel 级联模式下的渠道选择。
 // excludeIds 为本次请求已经尝试过的渠道 ID 集合；
 // watermarkRatio <= 0 按软水位线，> 0 按硬顶倍数（仅影响正常轮）。
 // 返回 nil 表示该分组下已无可尝试的渠道。
 func GetCascadeSatisfiedChannel(group string, model string, requestPath string, excludeIds map[int]bool, watermarkRatio float64) (*Channel, error) {
+	return GetCascadeSatisfiedChannelWithOptions(group, model, requestPath, excludeIds, watermarkRatio, CascadeSelectOptions{})
+}
+
+// GetCascadeSatisfiedChannelWithOptions 级联模式下支持客户端画像准入过滤的渠道选择。
+func GetCascadeSatisfiedChannelWithOptions(group string, model string, requestPath string, excludeIds map[int]bool, watermarkRatio float64, opts CascadeSelectOptions) (*Channel, error) {
 	candidates, err := cascadeCandidateChannels(group, model, requestPath)
 	if err != nil {
 		return nil, err
@@ -32,22 +44,97 @@ func GetCascadeSatisfiedChannel(group string, model string, requestPath string, 
 		return nil, nil
 	}
 
-	return selectCascadeChannel(group, candidates, excludeIds, watermarkRatio), nil
+	return selectCascadeChannelWithOptions(group, candidates, excludeIds, watermarkRatio, opts), nil
 }
 
 // selectCascadeChannel 在已按编排顺序排好的候选里三轮兜底选取渠道（水位线按 group 分组判定）
 func selectCascadeChannel(group string, candidates []*Channel, excludeIds map[int]bool, watermarkRatio float64) *Channel {
-	// 正常轮：健康、未试过、且 RPM 未达水位线（或硬顶）
-	if channel := pickCascadeChannel(group, candidates, excludeIds, true, watermarkRatio); channel != nil {
-		return channel
+	return selectCascadeChannelWithOptions(group, candidates, excludeIds, watermarkRatio, CascadeSelectOptions{})
+}
+
+func selectCascadeChannelWithOptions(group string, candidates []*Channel, excludeIds map[int]bool, watermarkRatio float64, opts CascadeSelectOptions) *Channel {
+	if opts.ClientProfile == "" {
+		// 正常轮：健康、未试过、且 RPM 未达水位线（或硬顶）
+		if channel := pickCascadeChannel(group, candidates, excludeIds, true, watermarkRatio); channel != nil {
+			return channel
+		}
+		// 打满轮：健康渠道全部达到水位线，交给负载率最低的那个接住溢出
+		if channel := pickLeastLoadedCascadeChannel(group, candidates, excludeIds); channel != nil {
+			return channel
+		}
+		// 熔断兜底轮：全部熔断时忽略健康标记与水位线，仍按顺序选一个未试过的渠道
+		return pickCascadeChannel(group, candidates, excludeIds, false, 0)
 	}
-	// 打满轮：健康渠道全部达到水位线，交给负载率最低的那个接住溢出
-	// （退回顺序第一个等于把溢出全砸在最满的渠道上）
-	if channel := pickLeastLoadedCascadeChannel(group, candidates, excludeIds); channel != nil {
-		return channel
+
+	filteredExclude := excludeIds
+	var clientSkipped []int
+	shadowSkipSet := make(map[int]bool)
+
+	for _, channel := range candidates {
+		if excludeIds[channel.Id] || IsChannelOverDailyQuota(channel.Id) {
+			continue
+		}
+		allowed, wouldSkip, _ := operation_setting.EvaluateChannelClientAdmission(group, channel.Id, opts.ClientProfile)
+		if !allowed {
+			if filteredExclude == nil || len(clientSkipped) == 0 {
+				copied := make(map[int]bool, len(excludeIds)+2)
+				for id, v := range excludeIds {
+					if v {
+						copied[id] = true
+					}
+				}
+				filteredExclude = copied
+			}
+			filteredExclude[channel.Id] = true
+			clientSkipped = append(clientSkipped, channel.Id)
+			if opts.OnClientSkip != nil {
+				opts.OnClientSkip(channel.Id, false)
+			}
+		} else if wouldSkip {
+			shadowSkipSet[channel.Id] = true
+		}
 	}
-	// 熔断兜底轮：全部熔断时忽略健康标记与水位线，仍按顺序选一个未试过的渠道
-	return pickCascadeChannel(group, candidates, excludeIds, false, 0)
+
+	// 三轮兜底（不含被 enforce 准入过滤跳过的渠道）
+	picked := pickCascadeChannel(group, candidates, filteredExclude, true, watermarkRatio)
+	if picked == nil {
+		picked = pickLeastLoadedCascadeChannel(group, candidates, filteredExclude)
+	}
+	if picked == nil {
+		picked = pickCascadeChannel(group, candidates, filteredExclude, false, 0)
+	}
+
+	// 仅对顺序在最终落点之前或等于最终落点的 shadow 不匹配渠道上报拟跳过，避免误报未触及的下游渠道
+	if picked != nil && len(shadowSkipSet) > 0 && opts.OnClientSkip != nil {
+		for _, channel := range candidates {
+			if shadowSkipSet[channel.Id] {
+				opts.OnClientSkip(channel.Id, true)
+			}
+			if channel.Id == picked.Id {
+				break
+			}
+		}
+	}
+
+	if picked != nil {
+		return picked
+	}
+
+	// 全泳道无其他可用渠道：默认严格保护受限渠道（返回 nil），仅当管理员显式开启兜底开关才第 4 轮放行
+	if len(clientSkipped) > 0 && operation_setting.GetCascadeSetting().ClientRoutingFallbackOnEmpty {
+		fallback := pickCascadeChannel(group, candidates, excludeIds, true, watermarkRatio)
+		if fallback == nil {
+			fallback = pickLeastLoadedCascadeChannel(group, candidates, excludeIds)
+		}
+		if fallback == nil {
+			fallback = pickCascadeChannel(group, candidates, excludeIds, false, 0)
+		}
+		if fallback != nil && opts.OnFallbackBypass != nil {
+			opts.OnFallbackBypass(fallback.Id)
+		}
+		return fallback
+	}
+	return nil
 }
 
 // CountCascadeCandidates 返回分组下候选渠道数量（级联模式的重试上限依据）

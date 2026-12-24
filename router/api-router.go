@@ -431,8 +431,10 @@ func SetApiRouter(router *gin.Engine) {
 		{
 			cascadeRoute.GET("/overview", controller.GetCascadeOverview)
 			cascadeRoute.GET("/health_events", controller.GetCascadeChannelHealthEvents)
+			cascadeRoute.GET("/client_routing_stats", controller.GetCascadeClientRoutingStats)
 			cascadeRoute.POST("/order", controller.UpdateCascadeOrder)
 			cascadeRoute.POST("/watermark", controller.UpdateCascadeWatermark)
+			cascadeRoute.POST("/client_routing_policy", controller.UpdateCascadeClientRoutingPolicy)
 			cascadeRoute.POST("/reset_health", controller.ResetCascadeChannelHealth)
 			cascadeRoute.POST("/purge_group", controller.PurgeCascadeGroup)
 			cascadeRoute.POST("/reset_affinity", controller.ResetCascadeGroupAffinity)

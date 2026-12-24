@@ -356,6 +356,25 @@
   判定条件是「扫描器跑过（`StreamStatus != nil`）+ `ReceivedResponseCount == 0` +
   补全 token 为 0」，不走扫描器的适配器不受影响。
 
+### 2.13 客户端画像分流（`service/client_profile.go` + `service/client_routing_stats.go`）
+
+用于保护自建 OAuth 号池（如 `#74 cpa-自建号池`），仅放行真 Codex CLI 或管理员勾选的 Coding Agent，其余杂项流量平滑绕行至泳道后续商业渠道，不拆分组、不拒请求、不计故障、不触发熔断。
+
+- **入口识别**：`middleware.ClientProfile()` 挂载在 `RequestGuard`、`AntiDistill` 之后、`Distribute` 之前，覆盖 `/v1/responses`、`/v1/responses/compact`、`/v1/chat/completions`、`/v1/messages`、`/v1/completions`。先走 Header 快速路径（`Originator`、`X-Codex-*`、`User-Agent`、`Anthropic-Beta`、`X-Title`、`HTTP-Referer`），未命中或自定义规则需要时再无损复用 `common.GetBodyStorage(c)` 提取 `instructions / system / tools`（超 256KB 或落盘 Body 安全退回 Header，严格 `Seek(0)` 还原）。
+- **画像枚举**：`codex_cli`、`claude_code`、`opencode`、`cursor_cline`、`chat_client`、`script_unknown`。
+- **热配置**：
+  - `cascade_setting.client_routing_mode`：`off` / `shadow` / `enforce`（全局上限裁剪，默认 `off`）。
+  - `cascade_setting.client_routing_fallback_on_empty`：全泳道无其他可用渠道时是否兜底放行进受限渠道（默认 `false` 严格保护号池）。
+  - `cascade_client_routing`：维护 `channel_policies`（渠道级默认）、`group_channel_policies`（分组覆盖，优先于渠道级）与 `custom_rules`（优先于内置规则）。
+- **选路与归属联动**：
+  - 级联选路三轮（正常 / 打满 / 熔断兜底）统一跳过 `enforce` 不匹配渠道；`shadow` 仅记录 `would_skip_channels`。
+  - 归属模式（`home_mode`）下不匹配触发 `detour_reason=client_profile_mismatch`，**临时绕行但不清除归属**，用户切回真 Codex CLI 时自动回归原渠道。
+  - 请求日志 `admin_info.client_routing` 留痕 `client_profile`、`matched_rule`、`mode`、`skipped_channels`、`would_skip_channels`、`final_channel_id`、`detour`、`detour_reason`、`fallback_bypass`。
+- **统计与看板**：
+  - 单节点内存滚动窗口（近 `15m` / `1h` / `today`）与近 300 条脱敏抽样缓冲（严禁记录正文与 API Key）。
+  - `GET /api/cascade/client_routing_stats`、`POST /api/cascade/client_routing_policy`（均受 `AdminAuth` 保护）；`GET /api/cascade/overview` 附带渠道生效策略与近 1h 画像构成。
+  - 编排页采用方案 A：渠道卡片准入徽章 + 迷你流量构成堆叠条、泳道内嵌「分流概览」紧凑流向矩阵、卡片 `...` 菜单快捷策略弹窗及右侧脱敏抽样抽屉。
+
 ## 3. 边界与已知限制
 
 1. **流式响应已开始向客户端吐字后 failure 无法透明切换**——级联的自动切换只覆盖首字节前

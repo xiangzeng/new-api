@@ -227,9 +227,22 @@ func cacheGetCascadeChannelExcluding(param *RetryParam, userGroup string, tried 
 	if IsChannelAffinityFirstPlacement(param.Ctx) {
 		watermarkRatio = GetChannelAffinityHomeHardWatermarkRatio()
 	}
+	selectOpts := model.CascadeSelectOptions{
+		ClientProfile: GetClientProfile(param.Ctx),
+		OnClientSkip: func(channelId int, shadow bool) {
+			reason := ""
+			if !shadow {
+				reason = ClientAffinityDetourReasonProfileMismatch
+			}
+			RecordClientRoutingSkip(param.Ctx, channelId, shadow, reason)
+		},
+		OnFallbackBypass: func(_ int) {
+			MarkClientRoutingFallbackBypass(param.Ctx)
+		},
+	}
 
 	if param.TokenGroup != "auto" {
-		channel, err := model.GetCascadeSatisfiedChannel(param.TokenGroup, param.ModelName, param.RequestPath, tried, watermarkRatio)
+		channel, err := model.GetCascadeSatisfiedChannelWithOptions(param.TokenGroup, param.ModelName, param.RequestPath, tried, watermarkRatio, selectOpts)
 		if err != nil {
 			return nil, param.TokenGroup, err
 		}
@@ -252,7 +265,7 @@ func cacheGetCascadeChannelExcluding(param *RetryParam, userGroup string, tried 
 	selectGroup := param.TokenGroup
 	for i := startGroupIndex; i < len(autoGroups); i++ {
 		autoGroup := autoGroups[i]
-		channel, err := model.GetCascadeSatisfiedChannel(autoGroup, param.ModelName, param.RequestPath, tried, watermarkRatio)
+		channel, err := model.GetCascadeSatisfiedChannelWithOptions(autoGroup, param.ModelName, param.RequestPath, tried, watermarkRatio, selectOpts)
 		if err != nil {
 			return nil, autoGroup, err
 		}

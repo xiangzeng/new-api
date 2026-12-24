@@ -30,23 +30,29 @@ type CascadeSetting struct {
 	// 容量绕行：错误内容命中关键词即视为「本次请求超出该渠道输入上限」，
 	// 本次换渠道重试但不计故障、不熔断、不改归属（优先于故障判定）
 	CapacityDetourKeywords []string `json:"capacity_detour_keywords"`
+	// 客户端画像分流全局模式：off（关闭）/ shadow（仅识别统计不改选路）/ enforce（按渠道准入策略生效）
+	ClientRoutingMode string `json:"client_routing_mode"`
+	// 全泳道无其他可用渠道时是否兜底放行进受限渠道；默认 false 严格保护自建 OAuth 号池
+	ClientRoutingFallbackOnEmpty bool `json:"client_routing_fallback_on_empty"`
 }
 
 var cascadeSetting = CascadeSetting{
-	Enabled:                 false,
-	FailureThreshold:        2,
-	CooldownSeconds:         120,
-	ProbeEnabled:            true,
-	ProbeIntervalSeconds:    60,
-	RecoverySuccessCount:    3,
-	MaxAttemptsPerRequest:   0,
-	WatermarkEnabled:        false,
-	SharedRpmEnabled:        false,
-	IncompleteStreamAsFault: true,
-	ExtraFaultStatusCodes:   []int{},
-	ExtraFaultKeywords:      []string{},
-	IgnoreFaultKeywords:     []string{},
-	CapacityDetourKeywords:  []string{"native input budget"},
+	Enabled:                      false,
+	FailureThreshold:             2,
+	CooldownSeconds:              120,
+	ProbeEnabled:                 true,
+	ProbeIntervalSeconds:         60,
+	RecoverySuccessCount:         3,
+	MaxAttemptsPerRequest:        0,
+	WatermarkEnabled:             false,
+	SharedRpmEnabled:             false,
+	IncompleteStreamAsFault:      true,
+	ExtraFaultStatusCodes:        []int{},
+	ExtraFaultKeywords:           []string{},
+	IgnoreFaultKeywords:          []string{},
+	CapacityDetourKeywords:       []string{"native input budget"},
+	ClientRoutingMode:            ClientRoutingModeOff,
+	ClientRoutingFallbackOnEmpty: false,
 }
 
 func init() {
@@ -87,4 +93,12 @@ func (s *CascadeSetting) GetRecoverySuccessCount() int {
 		return 3
 	}
 	return s.RecoverySuccessCount
+}
+
+// GetClientRoutingMode 返回归一化后的客户端画像分流全局模式（off / shadow / enforce）
+func (s *CascadeSetting) GetClientRoutingMode() string {
+	if s == nil {
+		return ClientRoutingModeOff
+	}
+	return NormalizeClientRoutingMode(s.ClientRoutingMode)
 }

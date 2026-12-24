@@ -37,7 +37,7 @@ import { ROLE } from '@/lib/roles'
 import { useAuthStore } from '@/stores/auth-store'
 
 import { updateCascadeSettingOption } from '../api'
-import type { CascadeSetting } from '../types'
+import type { CascadeSetting, ClientRoutingMode } from '../types'
 
 type SettingsForm = {
   enabled: boolean
@@ -45,6 +45,8 @@ type SettingsForm = {
   watermark_enabled: boolean
   shared_rpm_enabled: boolean
   incomplete_stream_as_fault: boolean
+  client_routing_mode: ClientRoutingMode
+  client_routing_fallback_on_empty: boolean
   failure_threshold: string
   cooldown_seconds: string
   probe_interval_seconds: string
@@ -63,6 +65,9 @@ function toForm(setting: CascadeSetting): SettingsForm {
     watermark_enabled: setting.watermark_enabled,
     shared_rpm_enabled: setting.shared_rpm_enabled ?? false,
     incomplete_stream_as_fault: setting.incomplete_stream_as_fault,
+    client_routing_mode: setting.client_routing_mode ?? 'off',
+    client_routing_fallback_on_empty:
+      setting.client_routing_fallback_on_empty ?? false,
     failure_threshold: String(setting.failure_threshold),
     cooldown_seconds: String(setting.cooldown_seconds),
     probe_interval_seconds: String(setting.probe_interval_seconds),
@@ -118,6 +123,14 @@ export function CascadeSettingsCard({
         {
           key: 'incomplete_stream_as_fault',
           value: form.incomplete_stream_as_fault,
+        },
+        {
+          key: 'client_routing_mode',
+          value: form.client_routing_mode,
+        },
+        {
+          key: 'client_routing_fallback_on_empty',
+          value: form.client_routing_fallback_on_empty,
         },
         {
           key: 'failure_threshold',
@@ -272,6 +285,41 @@ export function CascadeSettingsCard({
             />
             <Label htmlFor='cascade-incomplete-stream'>
               {t('Count silent stream breaks as faults')}
+            </Label>
+          </div>
+          <div className='flex items-center gap-2'>
+            <Label htmlFor='cascade-client-routing-mode'>
+              {t('Client routing mode')}
+            </Label>
+            <select
+              id='cascade-client-routing-mode'
+              value={form.client_routing_mode}
+              onChange={(e) =>
+                setForm((prev) => ({
+                  ...prev,
+                  client_routing_mode: e.target.value as ClientRoutingMode,
+                }))
+              }
+              className='bg-background border-input h-8 rounded-md border px-2 text-xs'
+            >
+              <option value='off'>{t('Off')}</option>
+              <option value='shadow'>{t('Shadow')}</option>
+              <option value='enforce'>{t('Enforce')}</option>
+            </select>
+          </div>
+          <div className='flex items-center gap-2'>
+            <Switch
+              id='cascade-client-routing-fallback'
+              checked={form.client_routing_fallback_on_empty}
+              onCheckedChange={(checked) =>
+                setForm((prev) => ({
+                  ...prev,
+                  client_routing_fallback_on_empty: checked,
+                }))
+              }
+            />
+            <Label htmlFor='cascade-client-routing-fallback'>
+              {t('Fallback to restricted channels when lane is empty')}
             </Label>
           </div>
         </div>

@@ -294,6 +294,7 @@ function CascadeContent() {
               key={group.name}
               group={group}
               recoveryTarget={setting?.recovery_success_count ?? 3}
+              globalClientRoutingMode={setting?.client_routing_mode ?? 'off'}
               fullChannelsById={channelsById}
               ids={idsByGroup.get(group.name) ?? []}
               onReorder={(nextIds) =>

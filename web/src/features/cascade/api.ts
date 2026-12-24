@@ -24,6 +24,10 @@ import type {
   CascadeOverviewResponse,
   CascadePurgeGroupResponse,
   CascadeResetAffinityResponse,
+  ClientProfile,
+  ClientRoutingMode,
+  ClientRoutingStatsResponse,
+  ClientRoutingWindow,
 } from './types'
 
 export async function getCascadeOverview() {
@@ -105,5 +109,36 @@ export async function updateCascadeSettingOption(
     key: `cascade_setting.${key}`,
     value,
   })
+  return res.data
+}
+
+export async function getCascadeClientRoutingStats(params: {
+  window: ClientRoutingWindow
+  group?: string
+  channel_id?: number
+  profile?: string
+  only_detour?: boolean
+  sample_limit?: number
+}) {
+  const res = await api.get<ClientRoutingStatsResponse>(
+    '/api/cascade/client_routing_stats',
+    { params }
+  )
+  return res.data
+}
+
+export async function saveCascadeClientRoutingPolicy(
+  policies: {
+    scope: 'channel' | 'group'
+    channel_id: number
+    group?: string
+    mode: ClientRoutingMode
+    allowed_client_profiles: ClientProfile[]
+  }[]
+) {
+  const res = await api.post<CascadeActionResponse>(
+    '/api/cascade/client_routing_policy',
+    { policies }
+  )
   return res.data
 }

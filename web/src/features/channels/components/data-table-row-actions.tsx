@@ -84,9 +84,13 @@ export function DataTableRowActions({ row }: DataTableRowActionsProps) {
 
 interface ChannelRowActionsProps {
   channel: Channel
+  extraMenuItems?: React.ReactNode
 }
 
-export function ChannelRowActions({ channel }: ChannelRowActionsProps) {
+export function ChannelRowActions({
+  channel,
+  extraMenuItems,
+}: ChannelRowActionsProps) {
   const { t } = useTranslation()
   const layout = useContext(ChannelRowActionsLayoutContext)
   const { setOpen, setCurrentRow, upstream } = useChannels()
@@ -309,6 +313,8 @@ export function ChannelRowActions({ channel }: ChannelRowActionsProps) {
               <Users size={16} />
             </DropdownMenuShortcut>
           </DropdownMenuItem>
+
+          {extraMenuItems}
 
           {/* Fetch Models */}
           <DropdownMenuItem onClick={handleFetchModels}>

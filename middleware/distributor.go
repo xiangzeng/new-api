@@ -19,6 +19,7 @@ import (
 	"github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/QuantumNous/new-api/relaykit/types"
 	"github.com/QuantumNous/new-api/service"
+	"github.com/QuantumNous/new-api/setting/operation_setting"
 	"github.com/QuantumNous/new-api/setting/ratio_setting"
 
 	"github.com/gin-gonic/gin"
@@ -170,12 +171,20 @@ func Distribute() func(c *gin.Context) {
 							detourReason = "over_daily_quota"
 						} else if service.IsChannelAffinityCapacitySkipped(c, preferred.Id) {
 							detourReason = "capacity_exceeded"
-						} else if service.ChannelAffinityHomeModeEnabled() {
-							if model.IsChannelOverWatermarkRatio(preferredGroup, preferred.Id, service.GetChannelAffinityHomeHardWatermarkRatio()) {
-								detourReason = "over_hard_watermark"
+						} else if allowed, wouldSkip, _ := operation_setting.EvaluateChannelClientAdmission(preferredGroup, preferred.Id, service.GetClientProfile(c)); !allowed {
+							detourReason = service.ClientAffinityDetourReasonProfileMismatch
+							service.RecordClientRoutingSkip(c, preferred.Id, false, detourReason)
+						} else {
+							if wouldSkip {
+								service.RecordClientRoutingSkip(c, preferred.Id, true, "")
 							}
-						} else if model.IsChannelOverWatermark(preferredGroup, preferred.Id) {
-							detourReason = "over_watermark"
+							if service.ChannelAffinityHomeModeEnabled() {
+								if model.IsChannelOverWatermarkRatio(preferredGroup, preferred.Id, service.GetChannelAffinityHomeHardWatermarkRatio()) {
+									detourReason = "over_hard_watermark"
+								}
+							} else if model.IsChannelOverWatermark(preferredGroup, preferred.Id) {
+								detourReason = "over_watermark"
+							}
 						}
 					}
 					switch {
@@ -229,6 +238,7 @@ func Distribute() func(c *gin.Context) {
 						return
 					}
 					if channel == nil {
+						service.FinalizeClientRoutingSelection(c, selectGroup, 0, modelRequest.Model)
 						showGroup := usingGroup
 						if usingGroup == "auto" && selectGroup != "" {
 							showGroup = fmt.Sprintf("auto(%s)", selectGroup)
@@ -237,6 +247,9 @@ func Distribute() func(c *gin.Context) {
 						abortWithOpenAiMessage(c, http.StatusServiceUnavailable, i18n.T(c, i18n.MsgDistributorNoAvailableChannel, map[string]any{"Group": showGroup, "Model": modelRequest.Model, "Detail": detail}), types.ErrorCodeModelNotFound)
 						return
 					}
+				}
+				if channel != nil {
+					service.FinalizeClientRoutingSelection(c, selectGroup, channel.Id, modelRequest.Model)
 				}
 			}
 		}
@@ -548,6 +561,7 @@ func SetupContextForSelectedChannel(c *gin.Context, channel *model.Channel, mode
 		return types.NewError(errors.New("channel is nil"), types.ErrorCodeGetChannelFailed, types.ErrOptionWithSkipRetry())
 	}
 	common.SetContextKey(c, constant.ContextKeyChannelId, channel.Id)
+	service.UpdateClientRoutingFinalChannel(c, channel.Id)
 	common.SetContextKey(c, constant.ContextKeyChannelName, channel.Name)
 	common.SetContextKey(c, constant.ContextKeyChannelType, channel.Type)
 	common.SetContextKey(c, constant.ContextKeyChannelCreateTime, channel.CreatedTime)

@@ -389,3 +389,101 @@ func TestGroupWatermarkFallsBackToLegacy(t *testing.T) {
 	assert.True(t, IsChannelOverWatermark("kiro-特价", 59), "特价单独设了 10，应判定为打满")
 	assert.False(t, IsChannelOverWatermark("free", 59), "分组显式设 0 = 不限流，不回落旧值")
 }
+
+func setClientRoutingForTest(t *testing.T, globalMode string, fallbackOnEmpty bool, chPolicies map[int]operation_setting.ChannelClientRoutingPolicy) {
+	t.Helper()
+	cs := operation_setting.GetCascadeSetting()
+	origCS := *cs
+	cs.Enabled = true
+	cs.ClientRoutingMode = globalMode
+	cs.ClientRoutingFallbackOnEmpty = fallbackOnEmpty
+
+	rs := operation_setting.GetCascadeClientRoutingSetting()
+	origCh := rs.ChannelPolicies
+	origGrp := rs.GroupChannelPolicies
+	rs.ChannelPolicies = chPolicies
+	rs.GroupChannelPolicies = map[string]map[int]operation_setting.ChannelClientRoutingPolicy{}
+	t.Cleanup(func() {
+		*cs = origCS
+		rs.ChannelPolicies = origCh
+		rs.GroupChannelPolicies = origGrp
+	})
+}
+
+func TestSelectCascadeChannelClientRoutingEnforceSkipsAllRounds(t *testing.T) {
+	resetCascadeHealthForTest(t)
+	resetChannelRpmRegistryForTest(t)
+	setCascadeGroupOrdersForTest(t, map[string][]int{"codex": {74, 80}})
+	setClientRoutingForTest(t, operation_setting.ClientRoutingModeEnforce, false, map[int]operation_setting.ChannelClientRoutingPolicy{
+		74: {Mode: operation_setting.ClientRoutingModeEnforce, AllowedClientProfiles: []string{operation_setting.ClientProfileCodexCLI}},
+	})
+
+	candidates := []*Channel{makeCascadeChannel(74, 10), makeCascadeChannel(80, 5)}
+
+	// 真 Codex CLI 正常进入 #74
+	picked := selectCascadeChannelWithOptions("codex", candidates, map[int]bool{}, 0, CascadeSelectOptions{
+		ClientProfile: operation_setting.ClientProfileCodexCLI,
+	})
+	require.NotNil(t, picked)
+	assert.Equal(t, 74, picked.Id)
+
+	// OpenCode 自动绕过 #74 落入 #80，且记录 skipped=[74]
+	var skipped []int
+	picked = selectCascadeChannelWithOptions("codex", candidates, map[int]bool{}, 0, CascadeSelectOptions{
+		ClientProfile: operation_setting.ClientProfileOpenCode,
+		OnClientSkip: func(channelId int, shadow bool) {
+			if !shadow {
+				skipped = append(skipped, channelId)
+			}
+		},
+	})
+	require.NotNil(t, picked)
+	assert.Equal(t, 80, picked.Id)
+	assert.Equal(t, []int{74}, skipped)
+
+	// 即使 #80 也不可用（已试过），熔断兜底轮也不把杂流量放回 #74（默认严格保护）
+	picked = selectCascadeChannelWithOptions("codex", candidates, map[int]bool{80: true}, 0, CascadeSelectOptions{
+		ClientProfile: operation_setting.ClientProfileOpenCode,
+	})
+	assert.Nil(t, picked)
+}
+
+func TestSelectCascadeChannelClientRoutingFallbackSwitchAndShadow(t *testing.T) {
+	resetCascadeHealthForTest(t)
+	resetChannelRpmRegistryForTest(t)
+	setCascadeGroupOrdersForTest(t, map[string][]int{"codex": {74, 80}})
+
+	candidates := []*Channel{makeCascadeChannel(74, 10), makeCascadeChannel(80, 5)}
+
+	// 开启空候选兜底开关后，第 4 轮放行并触发 OnFallbackBypass
+	setClientRoutingForTest(t, operation_setting.ClientRoutingModeEnforce, true, map[int]operation_setting.ChannelClientRoutingPolicy{
+		74: {Mode: operation_setting.ClientRoutingModeEnforce, AllowedClientProfiles: []string{operation_setting.ClientProfileCodexCLI}},
+	})
+	bypassed := 0
+	picked := selectCascadeChannelWithOptions("codex", candidates, map[int]bool{80: true}, 0, CascadeSelectOptions{
+		ClientProfile: operation_setting.ClientProfileOpenCode,
+		OnFallbackBypass: func(channelId int) {
+			bypassed = channelId
+		},
+	})
+	require.NotNil(t, picked)
+	assert.Equal(t, 74, picked.Id)
+	assert.Equal(t, 74, bypassed)
+
+	// Shadow 模式不改变选路，仅回调 would_skip
+	setClientRoutingForTest(t, operation_setting.ClientRoutingModeShadow, false, map[int]operation_setting.ChannelClientRoutingPolicy{
+		74: {Mode: operation_setting.ClientRoutingModeEnforce, AllowedClientProfiles: []string{operation_setting.ClientProfileCodexCLI}},
+	})
+	var wouldSkip []int
+	picked = selectCascadeChannelWithOptions("codex", candidates, map[int]bool{}, 0, CascadeSelectOptions{
+		ClientProfile: operation_setting.ClientProfileOpenCode,
+		OnClientSkip: func(channelId int, shadow bool) {
+			if shadow {
+				wouldSkip = append(wouldSkip, channelId)
+			}
+		},
+	})
+	require.NotNil(t, picked)
+	assert.Equal(t, 74, picked.Id)
+	assert.Equal(t, []int{74}, wouldSkip)
+}

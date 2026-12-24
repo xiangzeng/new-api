@@ -73,6 +73,88 @@ export type CascadeChannel = {
   daily_quota_cap: number
   /** 今天（服务器本地时间 0 点起）累计消耗（quota 单位） */
   today_used_quota: number
+  /** 该渠道在本分组生效的客户端画像准入策略 */
+  client_routing_policy?: EffectiveChannelClientRoutingPolicy
+  /** 该渠道在本分组近 1h 的客户端画像构成 */
+  client_profile_stats?: ChannelClientProfileSummary
+}
+
+export type ClientRoutingMode = 'off' | 'shadow' | 'enforce'
+
+export type ClientProfile =
+  | 'codex_cli'
+  | 'claude_code'
+  | 'opencode'
+  | 'cursor_cline'
+  | 'chat_client'
+  | 'script_unknown'
+
+export type ClientRoutingWindow = '15m' | '1h' | 'today'
+
+export type EffectiveChannelClientRoutingPolicy = {
+  scope: 'none' | 'channel' | 'group'
+  mode: ClientRoutingMode
+  channel_mode: ClientRoutingMode
+  allowed_client_profiles: ClientProfile[]
+}
+
+export type ChannelClientProfileSummary = {
+  total: number
+  detoured: number
+  shadow_detoured: number
+  counts: Record<string, number>
+}
+
+export type ClientRoutingFlowDest = {
+  channel_id: number
+  count: number
+}
+
+export type ClientRoutingProfileFlowRow = {
+  profile: ClientProfile
+  total: number
+  detoured: number
+  shadow_detoured: number
+  destinations: ClientRoutingFlowDest[]
+}
+
+export type ClientRoutingGroupStats = {
+  group: string
+  total_requests: number
+  total_detoured: number
+  total_shadow_detoured: number
+  channels: Record<string, ChannelClientProfileSummary>
+  flows: ClientRoutingProfileFlowRow[]
+}
+
+export type ClientRoutingSample = {
+  timestamp: number
+  request_id?: string
+  group: string
+  model?: string
+  request_path: string
+  masked_ua: string
+  client_profile: ClientProfile
+  matched_rule: string
+  mode: ClientRoutingMode
+  skipped_channels?: number[]
+  would_skip_channels?: number[]
+  final_channel_id: number
+  detour: boolean
+  detour_reason?: string
+  fallback_bypass?: boolean
+}
+
+export type ClientRoutingStatsResponse = {
+  success: boolean
+  message?: string
+  data?: {
+    window: ClientRoutingWindow
+    node_scope: string
+    global_mode: ClientRoutingMode
+    groups: Record<string, ClientRoutingGroupStats>
+    samples: ClientRoutingSample[]
+  }
 }
 
 export type CascadeGroup = {
@@ -98,6 +180,10 @@ export type CascadeSetting = {
   extra_fault_keywords: string[]
   ignore_fault_keywords: string[]
   capacity_detour_keywords: string[]
+  /** 客户端画像分流全局模式 */
+  client_routing_mode?: ClientRoutingMode
+  /** 全泳道空候选时是否兜底放行进受限渠道 */
+  client_routing_fallback_on_empty?: boolean
 }
 
 export type CascadeOverviewResponse = {
